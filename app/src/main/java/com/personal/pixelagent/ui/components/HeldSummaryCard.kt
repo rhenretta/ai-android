@@ -5,30 +5,39 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.ExpandLess
-import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Inbox
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.ReportOff
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,32 +51,14 @@ import androidx.compose.ui.unit.dp
 import com.personal.pixelagent.data.local.NotificationRecordEntity
 import com.personal.pixelagent.data.local.TriageTier
 
-/**
- * Collapsible Held Summary Card:
- * - Occupies 0dp when both active digest items and today's spam count are zero.
- * - Automatically collapses to a 1-line bar while the soft keyboard is open so conversation stays unobstructed.
- * - Exposes transparent `Why?` reasoning rationale and 1-tap `Alert next time` / `Mark spam` teaching chips.
- */
 @Composable
 fun HeldSummaryCard(
-    digestItems: List<NotificationRecordEntity>,
+    digestCount: Int,
     spamCountToday: Int,
-    isKeyboardOpen: Boolean,
-    onOpenItem: (NotificationRecordEntity) -> Unit,
-    onTeachItem: (NotificationRecordEntity, TriageTier, String) -> Unit,
-    onClearAll: () -> Unit,
+    onOpenDigest: () -> Unit,
     onOpenSpamVault: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    if (digestItems.isEmpty() && spamCountToday == 0) return
-
-    var expanded by rememberSaveable { mutableStateOf(true) }
-    LaunchedEffect(isKeyboardOpen) {
-        if (isKeyboardOpen) {
-            expanded = false
-        }
-    }
-
     Card(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(22.dp),
@@ -76,81 +67,34 @@ fun HeldSummaryCard(
         )
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            // Top summary header bar
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable(enabled = digestItems.isNotEmpty()) { expanded = !expanded }
+                    .clickable(onClick = onOpenDigest)
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                val headline = if (digestItems.isEmpty()) {
-                    "Summary clear"
-                } else {
-                    val apps = digestItems.map { it.appName }.distinct().take(3).joinToString(", ")
-                    "Held Summary (${digestItems.size}) · $apps"
-                }
-
+                Icon(
+                    imageVector = Icons.Outlined.Inbox,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
                 Text(
-                    text = headline,
+                    text = "Notification summary",
                     style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
-
-                if (digestItems.isNotEmpty()) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = onClearAll) {
-                            Text("Clear", style = MaterialTheme.typography.labelLarge)
-                        }
-                        Icon(
-                            imageVector = if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                            contentDescription = if (expanded) "Collapse summary" else "Expand summary",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            }
-
-            AnimatedVisibility(visible = expanded && digestItems.isNotEmpty()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp)
-                ) {
-                    digestItems.take(8).forEachIndexed { index, record ->
-                        if (index > 0) {
-                            HorizontalDivider(
-                                modifier = Modifier.padding(horizontal = 4.dp),
-                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
-                            )
-                        }
-                        DigestNotificationRow(
-                            record = record,
-                            onOpen = { onOpenItem(record) },
-                            onPromoteUrgent = {
-                                val who = record.sender.ifBlank { record.title }
-                                onTeachItem(
-                                    record,
-                                    TriageTier.URGENT,
-                                    "Treat notifications from '$who' in ${record.appName} similar to '${record.title}' as URGENT so they alert immediately."
-                                )
-                            },
-                            onDemoteSpam = {
-                                val who = record.sender.ifBlank { record.title }
-                                onTeachItem(
-                                    record,
-                                    TriageTier.SPAM,
-                                    "Disregard unsolicited or noisy notifications from '$who' in ${record.appName} similar to '${record.title}' as SPAM."
-                                )
-                            }
-                        )
-                    }
-                    Spacer(Modifier.height(6.dp))
-                }
+                Text(
+                    text = "$digestCount held",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Icon(
+                    imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
 
             if (spamCountToday > 0) {
@@ -179,6 +123,93 @@ fun HeldSummaryCard(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun NotificationDigestSheet(
+    digestItems: List<NotificationRecordEntity>,
+    onOpenItem: (NotificationRecordEntity) -> Unit,
+    onTeachItem: (NotificationRecordEntity, TriageTier, String) -> Unit,
+    onClearAll: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = MaterialTheme.colorScheme.surface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 20.dp, end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Notification summary", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        text = "${digestItems.size} held",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (digestItems.isNotEmpty()) {
+                    TextButton(onClick = onClearAll) {
+                        Text("Clear all")
+                    }
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Outlined.Close, contentDescription = "Close notification summary")
+                }
+            }
+
+            if (digestItems.isEmpty()) {
+                Text(
+                    text = "No held notifications",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 24.dp)
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier.weight(1f, fill = false),
+                    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 16.dp)
+                ) {
+                    items(digestItems, key = { it.id }) { record ->
+                        val who = record.sender.ifBlank { record.title }
+                        DigestNotificationRow(
+                            record = record,
+                            onOpen = { onOpenItem(record) },
+                            onPromoteUrgent = {
+                                onTeachItem(
+                                    record,
+                                    TriageTier.URGENT,
+                                    "Treat notifications from '$who' in ${record.appName} similar to '${record.title}' as URGENT."
+                                )
+                            },
+                            onDemoteSpam = {
+                                onTeachItem(
+                                    record,
+                                    TriageTier.SPAM,
+                                    "Disregard unsolicited or noisy notifications from '$who' in ${record.appName} similar to '${record.title}' as SPAM."
+                                )
+                            }
+                        )
+                        HorizontalDivider(
+                            modifier = Modifier.padding(horizontal = 8.dp),
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DigestNotificationRow(
     record: NotificationRecordEntity,
@@ -186,7 +217,7 @@ private fun DigestNotificationRow(
     onPromoteUrgent: () -> Unit,
     onDemoteSpam: () -> Unit
 ) {
-    var showWhy by remember(record.id) { mutableStateOf(false) }
+    var showWhy by rememberSaveable(record.id) { mutableStateOf(false) }
 
     val relativeTime = remember(record.postedAt) {
         DateUtils.getRelativeTimeSpanString(
@@ -235,18 +266,14 @@ private fun DigestNotificationRow(
         Text(
             text = record.title,
             style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.onSurface,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            color = MaterialTheme.colorScheme.onSurface
         )
         val summaryCopy = record.summaryLine?.takeIf { it.isNotBlank() } ?: record.body
         if (summaryCopy.isNotBlank()) {
             Text(
                 text = summaryCopy,
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
 
@@ -267,7 +294,7 @@ private fun DigestNotificationRow(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurface
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         AssistChip(
                             onClick = onPromoteUrgent,
                             leadingIcon = {

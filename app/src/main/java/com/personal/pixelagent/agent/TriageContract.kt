@@ -24,8 +24,17 @@ data class TriageVerdict(
 
 object TriageContract {
 
+    private fun triageCopy(description: String): JsonObject = buildJsonObject {
+        put("type", buildJsonArray {
+            add(JsonPrimitive("string"))
+            add(JsonPrimitive("null"))
+        })
+        put("description", JsonPrimitive(description))
+    }
+
     val JSON_SCHEMA: JsonObject = buildJsonObject {
         put("type", JsonPrimitive("object"))
+        put("additionalProperties", JsonPrimitive(false))
         put(
             "properties",
             buildJsonObject {
@@ -59,24 +68,15 @@ object TriageContract {
                 )
                 put(
                     "urgent_title",
-                    buildJsonObject {
-                        put("type", JsonPrimitive("string"))
-                        put("description", JsonPrimitive("Clear alert headline when tier is URGENT."))
-                    }
+                    triageCopy("Clear alert headline when tier is URGENT; otherwise null.")
                 )
                 put(
                     "urgent_body",
-                    buildJsonObject {
-                        put("type", JsonPrimitive("string"))
-                        put("description", JsonPrimitive("Clear, informative alert text when tier is URGENT."))
-                    }
+                    triageCopy("Clear, informative alert text when tier is URGENT; otherwise null.")
                 )
                 put(
                     "summary_bullet",
-                    buildJsonObject {
-                        put("type", JsonPrimitive("string"))
-                        put("description", JsonPrimitive("Crisp one-line digest summary (under 85 chars) when tier is SUMMARY."))
-                    }
+                    triageCopy("Crisp one-line digest summary (under 85 chars) when tier is SUMMARY; otherwise null.")
                 )
             }
         )
@@ -85,6 +85,9 @@ object TriageContract {
             buildJsonArray {
                 add(JsonPrimitive("rationale"))
                 add(JsonPrimitive("tier"))
+                add(JsonPrimitive("urgent_title"))
+                add(JsonPrimitive("urgent_body"))
+                add(JsonPrimitive("summary_bullet"))
             }
         )
     }
@@ -101,11 +104,11 @@ Follow this decision hierarchy:
 2. **Relationship & Reciprocal Engagement Signals**:
    - Carefully weigh the provided Relationship & Engagement Context (whether the sender is a saved/starred contact or close relation, whether the user actively messages or replies to this sender/thread in SMS or in-app chats, recent call history, and nearby calendar events).
 3. **Default Baseline Policy (when no matching user rule overrides this specific sender & context)**:
-   - `URGENT`: Direct 1:1 messages from real people the user knows or actively converses with; time-sensitive authentication/verification codes; critical security, financial fraud, or emergency alerts; imminent schedule or travel disruptions.
-   - `SUMMARY`: Group conversations where the user is not urgently needed right now; routine order/shipping/statement updates; newsletters or informational updates from services the user uses; non-urgent social notifications.
+   - `URGENT`: A trusted person's message that needs timely attention, a time-sensitive verification code, critical security or emergency alerts, and imminent schedule or travel disruptions. Use the device's local time, deadlines, and relationship context to assess how much a delay would matter.
+   - `SUMMARY`: Routine personal or group messages that can wait, routine order/shipping/statement updates, informational updates, and non-urgent social notifications.
    - `SPAM`: Unsolicited marketing promotions, coupon blasts, cold outreach, engagement bait, or repetitive ad notifications unrelated to an active user transaction.
 
-Always generate `rationale` FIRST before selecting `tier`, explicitly checking who the sender is and whether every condition of any candidate user rule matches this exact sender and message. Keep `summary_bullet`, `urgent_title`, and `urgent_body` clear and concise.
+Always generate `rationale` FIRST before selecting `tier`, explicitly checking who the sender is and whether every condition of any candidate user rule matches this exact sender and message. Android separately enforces Do Not Disturb and notification sound settings. Keep `summary_bullet`, `urgent_title`, and `urgent_body` clear and concise.
 """
 
     fun buildTriagePrompt(

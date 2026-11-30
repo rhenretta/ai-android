@@ -21,12 +21,10 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -89,12 +87,14 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.personal.pixelagent.data.local.ConversationTurnEntity
 import com.personal.pixelagent.data.local.MemoryCategory
+import com.personal.pixelagent.data.local.NotificationRecordEntity
 import com.personal.pixelagent.data.local.TriageTier
 import com.personal.pixelagent.data.local.TurnModality
 import com.personal.pixelagent.data.local.TurnRole
 import com.personal.pixelagent.data.local.UndoActionType
 import com.personal.pixelagent.ui.components.HeldSummaryCard
 import com.personal.pixelagent.ui.components.MemorySheet
+import com.personal.pixelagent.ui.components.NotificationDigestSheet
 import com.personal.pixelagent.ui.components.OnboardingCard
 import com.personal.pixelagent.ui.components.SettingsTraceSheet
 import com.personal.pixelagent.ui.components.SpamVaultSheet
@@ -105,11 +105,12 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
     private val focusKeyboardTrigger = mutableIntStateOf(0)
+    private val openDigestTrigger = mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        checkKeyboardExtra(intent)
+        handleLaunchExtras(intent)
 
         setContent {
             PixelAgentTheme {
@@ -135,10 +136,13 @@ class MainActivity : ComponentActivity() {
                 WorkspaceScreen(
                     uiState = uiState,
                     focusKeyboardNonce = focusKeyboardTrigger.intValue,
+                    openDigestNonce = openDigestTrigger.intValue,
+                    onRequestNotificationPermission = {
+                        permissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+                    },
                     onRequestRuntimePermissions = {
                         permissionLauncher.launch(
                             arrayOf(
-                                Manifest.permission.POST_NOTIFICATIONS,
                                 Manifest.permission.RECORD_AUDIO,
                                 Manifest.permission.READ_CONTACTS,
                                 Manifest.permission.READ_SMS,
@@ -151,7 +155,6 @@ class MainActivity : ComponentActivity() {
                     onToggleGatekeeper = { viewModel.toggleGatekeeper() },
                     onTogglePrivateMode = { viewModel.togglePrivateMode() },
                     onExitPrivateMode = { viewModel.exitPrivateModeAndWipe() },
-                    onSetSleepStrictCalls = { viewModel.setSleepStrictCalls(it) },
                     onSetTriageModel = { viewModel.setTriageModel(it) },
                     onSetTriageThinkingLevel = { viewModel.setTriageThinkingLevel(it) },
                     onSelectVoice = { viewModel.switchVoiceFromControls(it) },
@@ -178,18 +181,24 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        checkKeyboardExtra(intent)
+        handleLaunchExtras(intent)
     }
 
-    private fun checkKeyboardExtra(intent: Intent?) {
-        if (intent?.getBooleanExtra(EXTRA_FOCUS_KEYBOARD, false) == true) {
+    private fun handleLaunchExtras(intent: Intent?) {
+        if (intent == null) return
+        if (intent.getBooleanExtra(EXTRA_FOCUS_KEYBOARD, false)) {
             intent.removeExtra(EXTRA_FOCUS_KEYBOARD)
             focusKeyboardTrigger.intValue += 1
+        }
+        if (intent.getBooleanExtra(EXTRA_OPEN_DIGEST, false)) {
+            intent.removeExtra(EXTRA_OPEN_DIGEST)
+            openDigestTrigger.intValue += 1
         }
     }
 
     companion object {
         const val EXTRA_FOCUS_KEYBOARD = "extra_focus_keyboard"
+        const val EXTRA_OPEN_DIGEST = "extra_open_digest"
     }
 }
 
@@ -198,19 +207,20 @@ class MainActivity : ComponentActivity() {
 private fun WorkspaceScreen(
     uiState: MainUiState,
     focusKeyboardNonce: Int,
+    openDigestNonce: Int,
+    onRequestNotificationPermission: () -> Unit,
     onRequestRuntimePermissions: () -> Unit,
     onValidateAndSaveKey: (String) -> Unit,
     onToggleGatekeeper: () -> Unit,
     onTogglePrivateMode: () -> Unit,
     onExitPrivateMode: () -> Unit,
-    onSetSleepStrictCalls: (Boolean) -> Unit,
     onSetTriageModel: (String) -> Unit,
     onSetTriageThinkingLevel: (String) -> Unit,
     onSelectVoice: (String) -> Unit,
     onSendMessage: (String) -> Unit,
     onLaunchLiveVoice: () -> Unit,
-    onOpenNotification: (com.personal.pixelagent.data.local.NotificationRecordEntity) -> Unit,
-    onTeachNotification: (com.personal.pixelagent.data.local.NotificationRecordEntity, TriageTier, String) -> Unit,
+    onOpenNotification: (NotificationRecordEntity) -> Unit,
+    onTeachNotification: (NotificationRecordEntity, TriageTier, String) -> Unit,
     onClearDigest: () -> Unit,
     onPurgeSpam: () -> Unit,
     onCreateMemory: (MemoryCategory, String) -> Unit,
@@ -220,13 +230,13 @@ private fun WorkspaceScreen(
     onDismissError: () -> Unit
 ) {
     var draftText by rememberSaveable { mutableStateOf("") }
+    var showDigestSheet by rememberSaveable { mutableStateOf(false) }
     var showMemorySheet by rememberSaveable { mutableStateOf(false) }
     var showSpamSheet by rememberSaveable { mutableStateOf(false) }
     var showControlsSheet by rememberSaveable { mutableStateOf(false) }
 
     val focusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
-    val isKeyboardOpen = WindowInsets.isImeVisible
     val listState = rememberLazyListState()
 
     LaunchedEffect(focusKeyboardNonce) {
@@ -239,10 +249,21 @@ private fun WorkspaceScreen(
         }
     }
 
-    LaunchedEffect(uiState.timeline.size, uiState.isSendingText) {
-        val total = uiState.timeline.size + (if (uiState.isSendingText) 1 else 0)
-        if (total > 0) {
-            listState.animateScrollToItem(total - 1)
+    LaunchedEffect(openDigestNonce) {
+        if (openDigestNonce > 0) {
+            keyboardController?.hide()
+            showMemorySheet = false
+            showSpamSheet = false
+            showControlsSheet = false
+            showDigestSheet = true
+        }
+    }
+
+    LaunchedEffect(uiState.timeline.size, uiState.isSendingText, uiState.showSetupCard) {
+        val chatItems = uiState.timeline.size + (if (uiState.isSendingText) 1 else 0)
+        if (chatItems > 0) {
+            val setupItems = if (uiState.showSetupCard) 1 else 0
+            listState.animateScrollToItem(setupItems + chatItems - 1)
         }
     }
 
@@ -393,7 +414,17 @@ private fun WorkspaceScreen(
                 }
             }
 
-            // Main Scrollable Canvas: Progressive Setup -> Collapsible Summary -> Conversation Stream
+            HeldSummaryCard(
+                digestCount = uiState.digestItems.size,
+                spamCountToday = uiState.spamCountToday,
+                onOpenDigest = {
+                    keyboardController?.hide()
+                    showDigestSheet = true
+                },
+                onOpenSpamVault = { showSpamSheet = true },
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+            )
+
             LazyColumn(
                 state = listState,
                 modifier = Modifier
@@ -409,21 +440,8 @@ private fun WorkspaceScreen(
                             isValidatingKey = uiState.isValidatingKey,
                             permissions = uiState.permissions,
                             onValidateAndSaveKey = onValidateAndSaveKey,
+                            onRequestNotificationPermission = onRequestNotificationPermission,
                             onRequestRuntimePermissions = onRequestRuntimePermissions
-                        )
-                    }
-                }
-
-                if (uiState.digestItems.isNotEmpty() || uiState.spamCountToday > 0) {
-                    item(key = "held_summary_card") {
-                        HeldSummaryCard(
-                            digestItems = uiState.digestItems,
-                            spamCountToday = uiState.spamCountToday,
-                            isKeyboardOpen = isKeyboardOpen,
-                            onOpenItem = onOpenNotification,
-                            onTeachItem = onTeachNotification,
-                            onClearAll = onClearDigest,
-                            onOpenSpamVault = { showSpamSheet = true }
                         )
                     }
                 }
@@ -486,6 +504,19 @@ private fun WorkspaceScreen(
             )
         }
 
+        if (showDigestSheet) {
+            NotificationDigestSheet(
+                digestItems = uiState.digestItems,
+                onOpenItem = { item ->
+                    showDigestSheet = false
+                    onOpenNotification(item)
+                },
+                onTeachItem = onTeachNotification,
+                onClearAll = onClearDigest,
+                onDismiss = { showDigestSheet = false }
+            )
+        }
+
         if (showMemorySheet) {
             MemorySheet(
                 memories = uiState.activeMemories,
@@ -520,7 +551,6 @@ private fun WorkspaceScreen(
                 recentTraces = uiState.recentTraces,
                 onToggleGatekeeper = onToggleGatekeeper,
                 onTogglePrivateMode = onTogglePrivateMode,
-                onSetSleepStrictCalls = onSetSleepStrictCalls,
                 onSetTriageModel = onSetTriageModel,
                 onSetTriageThinkingLevel = onSetTriageThinkingLevel,
                 onSelectVoice = onSelectVoice,

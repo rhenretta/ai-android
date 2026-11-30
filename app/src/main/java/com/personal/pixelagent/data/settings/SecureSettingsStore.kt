@@ -19,7 +19,6 @@ data class AgentSettingsSnapshot(
     val voiceName: String,
     val previousVoiceName: String?,
     val gatekeeperEnabled: Boolean,
-    val sleepStrictCalls: Boolean,
     val privateModeActive: Boolean,
     val triageModel: String,
     val triageThinkingLevel: String,
@@ -46,19 +45,19 @@ class SecureSettingsStore internal constructor(
     val state: StateFlow<AgentSettingsSnapshot> = _state.asStateFlow()
 
     fun getApiKeyOrThrow(): String {
-        val key = prefs.getString(KEY_GEMINI_API_KEY, null)?.trim()
+        val key = prefs.getString(KEY_OPENAI_API_KEY, null)?.trim()
         if (key.isNullOrEmpty()) {
-            throw IllegalStateException("Gemini API key is not configured. Add GEMINI_API_KEY to .env and run deploy_and_grant_pixel.sh, or paste your key in Setup.")
+            throw IllegalStateException("OpenAI API key is not configured. Add OPENAI_API_KEY to .env and run deploy_and_grant_pixel.sh, or paste your key in Setup.")
         }
         return key
     }
 
-    fun hasApiKey(): Boolean = !prefs.getString(KEY_GEMINI_API_KEY, null)?.trim().isNullOrEmpty()
+    fun hasApiKey(): Boolean = !prefs.getString(KEY_OPENAI_API_KEY, null)?.trim().isNullOrEmpty()
 
     fun saveApiKey(apiKey: String) {
         val trimmed = apiKey.trim()
         require(trimmed.isNotEmpty()) { "API key cannot be blank." }
-        prefs.edit().putString(KEY_GEMINI_API_KEY, trimmed).remove(KEY_LAST_DEGRADED_ERROR).apply()
+        prefs.edit().putString(KEY_OPENAI_API_KEY, trimmed).remove(KEY_LAST_DEGRADED_ERROR).apply()
         refresh()
     }
 
@@ -83,13 +82,6 @@ class SecureSettingsStore internal constructor(
         refresh()
     }
 
-    fun isSleepStrictCalls(): Boolean = prefs.getBoolean(KEY_SLEEP_STRICT_CALLS, false)
-
-    fun setSleepStrictCalls(strict: Boolean) {
-        prefs.edit().putBoolean(KEY_SLEEP_STRICT_CALLS, strict).apply()
-        refresh()
-    }
-
     fun getZenRuleId(): String? = prefs.getString(KEY_ZEN_RULE_ID, null)
 
     fun setZenRuleId(ruleId: String?) {
@@ -98,12 +90,12 @@ class SecureSettingsStore internal constructor(
         }.apply()
     }
 
-    fun getTriageModel(): String = prefs.getString(KEY_TRIAGE_MODEL_V2, DEFAULT_TRIAGE_MODEL) ?: DEFAULT_TRIAGE_MODEL
+    fun getTriageModel(): String = prefs.getString(KEY_TRIAGE_MODEL, DEFAULT_TRIAGE_MODEL) ?: DEFAULT_TRIAGE_MODEL
 
     fun setTriageModel(model: String) {
         val clean = model.trim()
         require(clean.isNotEmpty()) { "Triage model cannot be blank." }
-        prefs.edit().putString(KEY_TRIAGE_MODEL_V2, clean).apply()
+        prefs.edit().putString(KEY_TRIAGE_MODEL, clean).apply()
         refresh()
     }
 
@@ -173,7 +165,6 @@ class SecureSettingsStore internal constructor(
         voiceName = getVoiceName(),
         previousVoiceName = prefs.getString(KEY_PREVIOUS_VOICE_NAME, null),
         gatekeeperEnabled = isGatekeeperEnabled(),
-        sleepStrictCalls = isSleepStrictCalls(),
         privateModeActive = isPrivateModeActive(),
         triageModel = getTriageModel(),
         triageThinkingLevel = getTriageThinkingLevel(),
@@ -182,22 +173,22 @@ class SecureSettingsStore internal constructor(
     )
 
     companion object {
-        const val DEFAULT_FEMALE_VOICE = "Kore"
-        const val DEFAULT_TRIAGE_MODEL = "gemini-3.8-flash"
+        const val DEFAULT_FEMALE_VOICE = "marin"
+        const val DEFAULT_TRIAGE_MODEL = "gpt-6.1-terra"
+        const val LIGHT_TRIAGE_MODEL = "gpt-6-luna"
         const val DEFAULT_TRIAGE_THINKING_LEVEL = "low"
-        const val DEFAULT_CHAT_MODEL = "gemini-3.8-flash"
-        const val DEFAULT_LIVE_MODEL = "gemini-3.8-live-extended-thinking"
+        const val DEFAULT_CHAT_MODEL = DEFAULT_TRIAGE_MODEL
+        const val DEFAULT_LIVE_MODEL = "gpt-realtime-2.1"
         val SUPPORTED_THINKING_LEVELS = setOf("low", "medium", "high")
 
-        private const val KEY_GEMINI_API_KEY = "gemini_api_key"
-        private const val KEY_VOICE_NAME = "voice_name"
-        private const val KEY_PREVIOUS_VOICE_NAME = "previous_voice_name"
+        private const val KEY_OPENAI_API_KEY = "openai_api_key"
+        private const val KEY_VOICE_NAME = "openai_voice_name"
+        private const val KEY_PREVIOUS_VOICE_NAME = "openai_previous_voice_name"
         private const val KEY_GATEKEEPER_ENABLED = "gatekeeper_enabled"
-        private const val KEY_SLEEP_STRICT_CALLS = "sleep_strict_calls"
         private const val KEY_ZEN_RULE_ID = "zen_rule_id"
-        private const val KEY_TRIAGE_MODEL_V2 = "triage_model_v2"
+        private const val KEY_TRIAGE_MODEL = "openai_triage_model"
         private const val KEY_TRIAGE_THINKING_LEVEL = "triage_thinking_level"
-        private const val KEY_LIVE_VOICE_MODEL = "live_voice_model"
+        private const val KEY_LIVE_VOICE_MODEL = "openai_live_voice_model"
         private const val KEY_LAST_DEGRADED_ERROR = "last_degraded_error"
         private const val KEY_PRIVATE_MODE_ACTIVE = "private_mode_active"
         private const val KEY_PRIVATE_START_TURN_ID = "private_start_turn_id"

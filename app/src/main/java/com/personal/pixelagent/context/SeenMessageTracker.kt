@@ -139,12 +139,11 @@ class SeenMessageTracker(
         matched: List<NotificationRecordEntity>,
         reason: String
     ) {
-        if (matched.isEmpty()) return
-        val ids = matched.map { it.id }
-        dao.markNotificationsSeen(ids)
+        val cleared = matched.filter { dao.markNotificationVersionSeen(it.id, it.postedAt) > 0 }
+        if (cleared.isEmpty()) return
 
         var anySummaryCleared = false
-        for (record in matched) {
+        for (record in cleared) {
             if (record.tier == TriageTier.URGENT || record.tier == TriageTier.PASSTHROUGH_ERROR) {
                 channelsManager.cancelUrgentNotification(record.id)
             }
@@ -179,7 +178,7 @@ class SeenMessageTracker(
                 subsystem = "GATEKEEPER",
                 eventType = "AUTO_DISMISSED_SEEN_NOTIFICATION",
                 reasoningRationale = reason,
-                decisionPayload = "clearedIds=$ids app=${matched.first().appName} sender=${matched.first().sender.ifBlank { matched.first().title }}"
+                decisionPayload = "clearedIds=${cleared.map { it.id }} app=${cleared.first().appName} sender=${cleared.first().sender.ifBlank { cleared.first().title }}"
             )
         }
     }

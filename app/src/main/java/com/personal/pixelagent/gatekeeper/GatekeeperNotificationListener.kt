@@ -12,6 +12,7 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import com.personal.pixelagent.PixelAgentApp
 import com.personal.pixelagent.context.CommunicationContextEngine
+import com.personal.pixelagent.data.local.TriageTier
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -38,7 +39,7 @@ class GatekeeperNotificationListener : NotificationListenerService() {
         super.onListenerConnected()
         val app = applicationContext as? PixelAgentApp ?: return
         listenerScope.launch {
-            app.container.zenModeController.syncGatekeeperRule()
+            app.container.zenModeController.removeLegacyGatekeeperRule()
             val activeDigest = app.container.database.agentDao().getActiveDigestItems()
             app.container.channelsManager.refreshLiveSummaryNotification(
                 activeDigestItems = activeDigest,
@@ -48,15 +49,18 @@ class GatekeeperNotificationListener : NotificationListenerService() {
         }
     }
 
-    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+    override fun onNotificationPosted(sbn: StatusBarNotification?, rankingMap: RankingMap?) {
         if (sbn == null) return
         val app = applicationContext as? PixelAgentApp ?: return
-
-        // If user paused Gatekeeper or has not configured an API key yet, leave Android notifications untouched
-        if (!app.container.settingsStore.isGatekeeperEnabled() || !app.container.settingsStore.hasApiKey()) return
-
-        // Structural OS boundary checks (never intercept own notifications, calls, alarms, media, or ongoing services)
-        if (shouldBypassStructurally(sbn)) return
+        if (sbn.packageName == app.packageName) return
+        val ranking = Ranking().takeIf { rankingMap?.getRanking(sbn.key, it) == true }
+        if (!app.container.settingsStore.isGatekeeperEnabled() || !app.container.settingsStore.hasApiKey() ||
+            !app.container.channelsManager.canPostNotifications() ||
+            NotificationInterceptionPolicy.shouldLeaveInShade(sbn, ranking, app.packageName)
+        ) {
+            leaveInShade(app, sbn)
+            return
+        }
 
         val notification = sbn.notification
         val extras = notification.extras ?: Bundle.EMPTY
@@ -69,7 +73,10 @@ class GatekeeperNotificationListener : NotificationListenerService() {
             ?: ""
 
         val threadLines = extractMessagingStyleLines(extras)
-        if (title.isBlank() && text.isBlank() && threadLines.isEmpty()) return
+        if (title.isBlank() && text.isBlank() && threadLines.isEmpty()) {
+            leaveInShade(app, sbn)
+            return
+        }
 
         val sender = extractSenderLabel(extras, title)
         val appName = resolveAppName(sbn.packageName)
@@ -92,7 +99,7 @@ class GatekeeperNotificationListener : NotificationListenerService() {
         // 2. Dismiss the raw notification so unvetted clutter never piles up in the shade
         cancelNotification(sbn.key)
 
-        // 3. Submit into 800ms per-thread burst coalescer for rationale-first AI triage
+        // Reuse the source notification's identity and avoid echoing a sound Android already played.
         val payload = CapturedNotificationPayload(
             sbnKey = sbn.key,
             shortcutId = shortcutId,
@@ -104,11 +111,19 @@ class GatekeeperNotificationListener : NotificationListenerService() {
             title = title.ifBlank { appName },
             body = text.ifBlank { threadLines.lastOrNull().orEmpty() },
             messagingThreadLines = threadLines,
-            postedAt = sbn.postTime
+            postedAt = sbn.postTime,
+            allowSound = ranking != null && ranking.matchesInterruptionFilter() &&
+                ranking.lastAudiblyAlertedMillis < sbn.postTime &&
+                NotificationInterceptionPolicy.canAlert(sbn, ranking)
         )
 
+        coalescer.submit(sbn.key, payload)
+    }
+
+    private fun leaveInShade(app: PixelAgentApp, sbn: StatusBarNotification) {
+        coalescer.cancel(sbn.key)
         listenerScope.launch {
-            coalescer.submit(sbn.key, payload)
+            app.container.triageEngine.releaseToSource(sbn.key, sbn.postTime)
         }
     }
 
@@ -118,61 +133,38 @@ class GatekeeperNotificationListener : NotificationListenerService() {
         reason: Int
     ) {
         if (sbn == null) return
-        if (sbn.packageName == applicationContext.packageName) {
+        if (sbn.packageName == applicationContext.packageName &&
+            (reason == REASON_CLICK || reason == REASON_CANCEL || reason == REASON_CANCEL_ALL)
+        ) {
             val extras = sbn.notification.extras
             val explicitRecordId = extras?.getLong(NotificationChannelsManager.EXTRA_PIXEL_RECORD_ID, -1L) ?: -1L
+            if (explicitRecordId <= 0L) return
+            val sourcePostedAt = extras?.getLong(NotificationChannelsManager.EXTRA_PIXEL_SOURCE_POSTED_AT, -1L) ?: -1L
             val subText = extras?.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString().orEmpty()
-            val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
             val app = applicationContext as? PixelAgentApp ?: return
 
-            if (explicitRecordId > 0L || reason == REASON_CLICK) {
-                listenerScope.launch {
-                    val dao = app.container.database.agentDao()
-                    val matched = if (explicitRecordId > 0L) {
-                        dao.getNotificationById(explicitRecordId)
-                    } else {
-                        dao.searchNotifications(title, null, limit = 1).firstOrNull()
-                    }
-                    if (matched != null) {
-                        dao.markNotificationsSeen(listOf(matched.id))
-                        if (reason == REASON_CLICK) {
-                            val senderKey = CommunicationContextEngine.buildSenderKey(
-                                matched.packageName,
-                                matched.shortcutId,
-                                matched.sender.ifBlank { matched.title }
-                            )
-                            app.container.actionIntentCache.recordEngagement(
-                                senderKey = senderKey,
-                                packageName = matched.packageName,
-                                displayName = matched.sender.ifBlank { subText },
-                                opened = true
-                            )
-                        }
-                    }
+            listenerScope.launch {
+                val dao = app.container.database.agentDao()
+                val matched = dao.getNotificationById(explicitRecordId) ?: return@launch
+                if (matched.tier != TriageTier.URGENT && matched.tier != TriageTier.PASSTHROUGH_ERROR) return@launch
+                if (sourcePostedAt < 0L && matched.postedAt > sbn.postTime) return@launch
+                val seenVersion = sourcePostedAt.takeIf { it >= 0L } ?: matched.postedAt
+                if (dao.markNotificationVersionSeen(matched.id, seenVersion) == 0) return@launch
+
+                if (reason == REASON_CLICK) {
+                    val senderKey = CommunicationContextEngine.buildSenderKey(
+                        matched.packageName,
+                        matched.shortcutId,
+                        matched.sender.ifBlank { matched.title }
+                    )
+                    app.container.actionIntentCache.recordEngagement(
+                        senderKey = senderKey,
+                        packageName = matched.packageName,
+                        displayName = matched.sender.ifBlank { subText },
+                        opened = true
+                    )
                 }
             }
-        }
-    }
-
-    private fun shouldBypassStructurally(sbn: StatusBarNotification): Boolean {
-        if (sbn.packageName == applicationContext.packageName) return true
-        if (sbn.isOngoing) return true
-
-        val notif = sbn.notification
-        if ((notif.flags and Notification.FLAG_FOREGROUND_SERVICE) != 0) return true
-        if ((notif.flags and Notification.FLAG_GROUP_SUMMARY) != 0) {
-            val text = notif.extras?.getCharSequence(Notification.EXTRA_TEXT)
-            if (text.isNullOrBlank()) return true
-        }
-
-        return when (notif.category) {
-            Notification.CATEGORY_CALL,
-            Notification.CATEGORY_ALARM,
-            Notification.CATEGORY_TRANSPORT,
-            Notification.CATEGORY_NAVIGATION,
-            Notification.CATEGORY_SERVICE,
-            Notification.CATEGORY_SYSTEM -> true
-            else -> false
         }
     }
 

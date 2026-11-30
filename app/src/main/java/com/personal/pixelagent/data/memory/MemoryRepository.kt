@@ -6,6 +6,8 @@ import com.personal.pixelagent.data.local.MemoryEntity
 import com.personal.pixelagent.network.EmbeddingProvider
 import com.personal.pixelagent.observability.TraceLogger
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 data class RetrievedMemoryContext(
     val standingDirectives: List<MemoryEntity>,
@@ -37,6 +39,8 @@ class MemoryRepository(
     private val embeddingClient: EmbeddingProvider,
     private val traceLogger: TraceLogger
 ) {
+    private val reindexMutex = Mutex()
+
     fun observeActiveMemories(): Flow<List<MemoryEntity>> = dao.observeActiveMemories()
 
     suspend fun listActiveMemories(): List<MemoryEntity> = dao.getActiveMemories()
@@ -142,25 +146,54 @@ class MemoryRepository(
 
     suspend fun retrieveContext(queryText: String, topK: Int = 8): RetrievedMemoryContext {
         val allActive = dao.getActiveMemories()
-        if (allActive.isEmpty()) {
-            return RetrievedMemoryContext(emptyList(), emptyList())
-        }
-
-        val standing = allActive.filter { it.category == MemoryCategory.STANDING_DIRECTIVE }
         val candidates = allActive.filter { it.category != MemoryCategory.STANDING_DIRECTIVE }
 
-        if (candidates.isEmpty() || queryText.isBlank() || candidates.size <= DIRECT_IN_CONTEXT_THRESHOLD) {
-            return RetrievedMemoryContext(standing, candidates.take(DIRECT_IN_CONTEXT_THRESHOLD))
+        if (queryText.isBlank() || candidates.size <= DIRECT_IN_CONTEXT_THRESHOLD) {
+            return RetrievedMemoryContext(
+                allActive.filter { it.category == MemoryCategory.STANDING_DIRECTIVE },
+                candidates.take(DIRECT_IN_CONTEXT_THRESHOLD)
+            )
         }
 
         val queryVec = EmbeddingMath.normalizeL2(embeddingClient.embedText(queryText))
-        val ranked = rankMemoriesBySimilarity(queryVec, candidates, topK)
-        return RetrievedMemoryContext(standingDirectives = standing, relevantMemories = ranked)
+        val indexedMemories = if (candidates.any { !EmbeddingMath.hasCurrentFormat(it.embeddingBlob) }) {
+            reindexLegacyMemories()
+        } else {
+            allActive
+        }
+        return RetrievedMemoryContext(
+            standingDirectives = indexedMemories.filter { it.category == MemoryCategory.STANDING_DIRECTIVE },
+            relevantMemories = rankMemoriesBySimilarity(
+                queryVec,
+                indexedMemories.filter { it.category != MemoryCategory.STANDING_DIRECTIVE },
+                topK
+            )
+        )
+    }
+
+    private suspend fun reindexLegacyMemories(): List<MemoryEntity> = reindexMutex.withLock {
+        val unindexedMemories = dao.getActiveMemories().filter {
+            it.category != MemoryCategory.STANDING_DIRECTIVE && !EmbeddingMath.hasCurrentFormat(it.embeddingBlob)
+        }
+        for (batch in unindexedMemories.chunked(REINDEX_BATCH_SIZE)) {
+            val vectors = embeddingClient.embedTexts(batch.map { it.content })
+            for ((memory, vector) in batch.zip(vectors)) {
+                dao.reindexMemory(
+                    memoryId = memory.id,
+                    content = memory.content,
+                    oldEmbeddingBlob = memory.embeddingBlob,
+                    embeddingBlob = EmbeddingMath.toBytes(EmbeddingMath.normalizeL2(vector))
+                )
+            }
+        }
+        dao.getActiveMemories()
     }
 
     companion object {
         /** Below this count, pass all active memories directly in-prompt to save ~500ms of network embedding RTT. */
         const val DIRECT_IN_CONTEXT_THRESHOLD = 25
+        private const val REINDEX_BATCH_SIZE = 32
+
         fun rankMemoriesBySimilarity(
             normalizedQuery: FloatArray,
             candidates: List<MemoryEntity>,
@@ -168,10 +201,10 @@ class MemoryRepository(
         ): List<MemoryEntity> {
             return candidates
                 .map { entity ->
-                    val score = entity.embeddingBlob?.let { blob ->
+                    val score = entity.embeddingBlob?.takeIf(EmbeddingMath::hasCurrentFormat)?.let { blob ->
                         val vec = EmbeddingMath.fromBytes(blob)
                         EmbeddingMath.cosineSimilarityNormalized(normalizedQuery, vec)
-                    } ?: -1f
+                    } ?: Float.NEGATIVE_INFINITY
                     entity to score
                 }
                 .sortedByDescending { it.second }

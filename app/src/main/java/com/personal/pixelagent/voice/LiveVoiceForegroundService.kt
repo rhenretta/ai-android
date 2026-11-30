@@ -12,9 +12,10 @@ import com.personal.pixelagent.data.local.ConversationTurnEntity
 import com.personal.pixelagent.data.local.TurnModality
 import com.personal.pixelagent.data.local.TurnRole
 import com.personal.pixelagent.data.settings.PrivateSessionBounds
+import com.personal.pixelagent.data.settings.SecureSettingsStore
 import com.personal.pixelagent.gatekeeper.NotificationChannelsManager
-import com.personal.pixelagent.network.GeminiLiveWebSocketClient
 import com.personal.pixelagent.network.LiveServerEvent
+import com.personal.pixelagent.network.OpenAiRealtimeWebSocketClient
 import com.personal.pixelagent.network.SeedDialogueTurn
 import com.personal.pixelagent.widget.AgentVoiceWidgetProvider
 import kotlinx.coroutines.CoroutineScope
@@ -44,7 +45,7 @@ enum class VoiceSessionPhase {
 
 data class LiveVoiceSessionState(
     val phase: VoiceSessionPhase = VoiceSessionPhase.IDLE,
-    val activeVoiceName: String = "Kore",
+    val activeVoiceName: String = SecureSettingsStore.DEFAULT_FEMALE_VOICE,
     val isPrivateMode: Boolean = false,
     val rollingTranscript: String = "",
     val latestActionReceipt: String? = null,
@@ -60,7 +61,8 @@ class LiveVoiceForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var audioController: AudioDuplexController? = null
-    private var wsClient: GeminiLiveWebSocketClient? = null
+    @Volatile
+    private var wsClient: OpenAiRealtimeWebSocketClient? = null
     private var rmsObserverJob: Job? = null
 
     private var sessionId: String = UUID.randomUUID().toString()
@@ -73,6 +75,7 @@ class LiveVoiceForegroundService : Service() {
     private var currentExchangeInMemoryIndex: Int? = null
     private var privateModeInMemoryStartIndex: Int = 0
     private var isExecutingToolCall: Boolean = false
+    @Volatile
     private var suppressPersistenceForPrivateExit: Boolean = false
     private var pendingExitBoundsToFinalize: PrivateSessionBounds? = null
 
@@ -169,8 +172,10 @@ class LiveVoiceForegroundService : Service() {
                 val duplex = AudioDuplexController(
                     context = applicationContext,
                     scope = serviceScope,
-                    onMicPcm16kChunk = { bytes, len ->
-                        wsClient?.sendPcm16kAudioChunk(bytes, len)
+                    onMicPcm24kChunk = { bytes, len ->
+                        if (!suppressPersistenceForPrivateExit) {
+                            wsClient?.sendPcm24kAudioChunk(bytes, len)
+                        }
                     }
                 )
                 duplex.start()
@@ -185,6 +190,8 @@ class LiveVoiceForegroundService : Service() {
 
                 // Register live voice hot-swap hook so `switch_agent_voice` immediately reconnects in the new voice
                 app.container.toolExecutor.onActiveVoiceSwitched = { newVoice ->
+                    wsClient?.disconnect()
+                    audioController?.flushPlaybackImmediately()
                     if (!suppressPersistenceForPrivateExit) {
                         flushTranscriptBuffersToDatabase(app)
                     }
@@ -265,8 +272,10 @@ class LiveVoiceForegroundService : Service() {
                             // Spoken exit: allow brief spoken confirmation without persisting, then scrub WS on turn completion
                             suppressPersistenceForPrivateExit = true
                             pendingExitBoundsToFinalize = bounds
+                            wsClient?.discardUncommittedInputAudio()
                         } else {
                             // Manual 1-tap Exit & Wipe button while voice session is open: flush audio and scrub WS immediately
+                            wsClient?.disconnect(immediately = true)
                             audioController?.flushPlaybackImmediately()
                             suppressPersistenceForPrivateExit = false
                             pendingExitBoundsToFinalize = null
@@ -315,13 +324,13 @@ class LiveVoiceForegroundService : Service() {
 
                 val priorDbTurns = recentDbEntities.map { turn ->
                     SeedDialogueTurn(
-                        role = if (turn.role == TurnRole.USER) "user" else "model",
+                        role = if (turn.role == TurnRole.USER) "user" else "assistant",
                         text = turn.text
                     )
                 }
                 inSessionTurns.addAll(priorDbTurns)
 
-                val liveClient = GeminiLiveWebSocketClient(
+                val liveClient = OpenAiRealtimeWebSocketClient(
                     httpClient = app.container.httpClient,
                     apiKeyProvider = { app.container.settingsStore.getApiKeyOrThrow() },
                     scope = serviceScope,
@@ -333,7 +342,7 @@ class LiveVoiceForegroundService : Service() {
                     model = app.container.settingsStore.getLiveVoiceModel(),
                     voiceName = initialVoiceName,
                     systemInstruction = systemInstruction,
-                    nonBlockingFunctionDeclarations = app.container.toolExecutor.buildLiveNonBlockingDeclarationsJson(),
+                    tools = app.container.toolExecutor.buildFunctionToolsJson(),
                     seedTurns = priorDbTurns
                 )
             } catch (t: Throwable) {
@@ -341,7 +350,7 @@ class LiveVoiceForegroundService : Service() {
                     app.container.traceLogger.logError(
                         subsystem = "VOICE_LIVE",
                         eventType = "SESSION_INIT_ERROR",
-                        contextMessage = "Failed to initialize Gemini Live session",
+                        contextMessage = "Failed to initialize OpenAI Realtime session",
                         throwable = t
                     )
                 }
@@ -386,7 +395,7 @@ class LiveVoiceForegroundService : Service() {
             }
 
             is LiveServerEvent.AudioChunk -> {
-                audioController?.enqueueSpeakerPcm24k(event.pcm24kBytes)
+                audioController?.enqueueSpeakerPcm24k(event.itemId, event.pcm24kBytes)
                 if (_sessionState.value.phase != VoiceSessionPhase.SPEAKING && !_sessionState.value.isMuted) {
                     _sessionState.update { it.copy(phase = VoiceSessionPhase.SPEAKING) }
                 }
@@ -425,8 +434,11 @@ class LiveVoiceForegroundService : Service() {
                 }
             }
 
-            LiveServerEvent.Interrupted -> {
-                audioController?.flushPlaybackImmediately()
+            is LiveServerEvent.Interrupted -> {
+                val playedMs = audioController?.flushPlaybackImmediately(event.itemId)
+                if (event.itemId != null && playedMs != null) {
+                    wsClient?.truncateAudio(event.itemId, event.contentIndex, playedMs)
+                }
                 if (suppressPersistenceForPrivateExit) {
                     completeVoiceExchange(app)
                     return
@@ -439,27 +451,15 @@ class LiveVoiceForegroundService : Service() {
                 }
             }
 
-            is LiveServerEvent.InteractionStatusChanged -> {
-                when (event.status) {
-                    "IN_PROGRESS" -> {
-                        if (_sessionState.value.phase != VoiceSessionPhase.SPEAKING) {
-                            _sessionState.update { it.copy(phase = VoiceSessionPhase.THINKING) }
-                        }
-                    }
-                    "IDLE" -> {
-                        val reconnected = completeVoiceExchange(app)
-                        if (!reconnected) {
-                            _sessionState.update {
-                                it.copy(phase = if (it.isMuted) VoiceSessionPhase.MUTED else VoiceSessionPhase.LISTENING)
-                            }
-                        }
-                    }
+            LiveServerEvent.ResponseStarted -> {
+                if (_sessionState.value.phase != VoiceSessionPhase.SPEAKING && !_sessionState.value.isMuted) {
+                    _sessionState.update { it.copy(phase = VoiceSessionPhase.THINKING) }
                 }
             }
 
             LiveServerEvent.TurnComplete -> {
                 val reconnected = completeVoiceExchange(app)
-                if (!reconnected && _sessionState.value.phase == VoiceSessionPhase.SPEAKING) {
+                if (!reconnected) {
                     _sessionState.update {
                         it.copy(phase = if (it.isMuted) VoiceSessionPhase.MUTED else VoiceSessionPhase.LISTENING)
                     }
@@ -483,7 +483,7 @@ class LiveVoiceForegroundService : Service() {
                 } finally {
                     isExecutingToolCall = false
                 }
-                wsClient?.sendToolResponse(event.id, event.name, output)
+                wsClient?.sendToolResponse(event.id, output)
                 if (event.name != "set_private_mode") {
                     val receiptLabel = when (event.name) {
                         "update_memory" -> {
@@ -511,10 +511,7 @@ class LiveVoiceForegroundService : Service() {
             }
 
             is LiveServerEvent.Disconnected -> {
-                // Ignore clean intentional disconnect during hot-swap or private-exit reconnect
-                if (_sessionState.value.phase != VoiceSessionPhase.CONNECTING) {
-                    shutdownSession()
-                }
+                shutdownSession()
             }
 
             is LiveServerEvent.Error -> {
@@ -541,10 +538,10 @@ class LiveVoiceForegroundService : Service() {
     }
 
     private suspend fun completeVoiceExchange(app: PixelAgentApp): Boolean {
-        currentExchangeUserTurnId = null
-        currentExchangeInMemoryIndex = null
-
         if (suppressPersistenceForPrivateExit) {
+            wsClient?.disconnect(immediately = true)
+            currentExchangeUserTurnId = null
+            currentExchangeInMemoryIndex = null
             userTranscriptBuffer.clear()
             modelTranscriptBuffer.clear()
             val bounds = pendingExitBoundsToFinalize
@@ -579,6 +576,8 @@ class LiveVoiceForegroundService : Service() {
 
         if (userTranscriptBuffer.isNotEmpty()) persistAndClearUserTranscript(app)
         if (modelTranscriptBuffer.isNotEmpty()) persistAndClearModelTranscript(app)
+        currentExchangeUserTurnId = null
+        currentExchangeInMemoryIndex = null
         return false
     }
 
@@ -587,7 +586,7 @@ class LiveVoiceForegroundService : Service() {
         val newMuted = !controller.isMuted
         controller.isMuted = newMuted
         if (newMuted) {
-            wsClient?.sendAudioStreamEnd()
+            wsClient?.discardUncommittedInputAudio()
         }
         _sessionState.update {
             it.copy(
@@ -637,7 +636,7 @@ class LiveVoiceForegroundService : Service() {
         modelTranscriptBuffer.clear()
         if (text.isEmpty() || suppressPersistenceForPrivateExit) return null
 
-        inSessionTurns.add(SeedDialogueTurn("model", text))
+        inSessionTurns.add(SeedDialogueTurn("assistant", text))
         return app.container.database.agentDao().insertConversationTurn(
             ConversationTurnEntity(
                 sessionId = sessionId,
@@ -690,7 +689,7 @@ class LiveVoiceForegroundService : Service() {
         wsClient = null
         _sessionState.value = LiveVoiceSessionState(
             phase = VoiceSessionPhase.IDLE,
-            activeVoiceName = app?.container?.settingsStore?.getVoiceName() ?: "Kore",
+            activeVoiceName = app?.container?.settingsStore?.getVoiceName() ?: SecureSettingsStore.DEFAULT_FEMALE_VOICE,
             isPrivateMode = app?.container?.settingsStore?.isPrivateModeActive() ?: false
         )
         AgentVoiceWidgetProvider.requestRefresh(this)

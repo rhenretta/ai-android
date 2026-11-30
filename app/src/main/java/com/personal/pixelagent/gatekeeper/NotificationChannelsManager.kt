@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import com.personal.pixelagent.R
@@ -19,28 +20,56 @@ class NotificationChannelsManager(private val context: Context) {
     private val notificationManager: NotificationManager by lazy {
         context.getSystemService(NotificationManager::class.java)
     }
+    private val legacyUrgentChannel by lazy {
+        notificationManager.getNotificationChannel(LEGACY_CHANNEL_URGENT)
+    }
+    private val legacyDigestChannel by lazy {
+        notificationManager.getNotificationChannel(LEGACY_CHANNEL_LIVE_SUMMARY)
+    }
 
     fun ensureChannelsCreated() {
+        val previousUrgent = legacyUrgentChannel
+        val quietUrgentImportance = (previousUrgent?.importance ?: NotificationManager.IMPORTANCE_LOW)
+            .coerceAtMost(NotificationManager.IMPORTANCE_LOW)
+        val digestImportance = (legacyDigestChannel?.importance ?: NotificationManager.IMPORTANCE_LOW)
+            .coerceAtMost(NotificationManager.IMPORTANCE_LOW)
+
         val urgentChannel = NotificationChannel(
             CHANNEL_URGENT,
-            "Important Breakthrough Alerts",
-            NotificationManager.IMPORTANCE_HIGH
+            "Important alerts",
+            previousUrgent?.importance ?: NotificationManager.IMPORTANCE_HIGH
         ).apply {
-            description = "High-priority notifications vetted as important by your AI Agent; bypasses Gatekeeper silence."
-            setBypassDnd(true)
-            enableVibration(true)
+            description = "Important notifications that can alert when Do Not Disturb is off."
+            if (previousUrgent != null) {
+                setSound(previousUrgent.sound, previousUrgent.audioAttributes)
+                vibrationPattern = previousUrgent.vibrationPattern
+                lockscreenVisibility = previousUrgent.lockscreenVisibility
+                setShowBadge(previousUrgent.canShowBadge())
+            }
+            enableVibration(previousUrgent?.shouldVibrate() ?: true)
+        }
+
+        val quietUrgentChannel = NotificationChannel(
+            CHANNEL_URGENT_SILENT,
+            "Silent important alerts",
+            quietUrgentImportance
+        ).apply {
+            description = "Important notifications shown silently during Do Not Disturb or when an update needs no alert."
+            setSound(null, null)
+            enableVibration(false)
+            previousUrgent?.let { lockscreenVisibility = it.lockscreenVisibility }
         }
 
         val digestChannel = NotificationChannel(
             CHANNEL_LIVE_SUMMARY,
-            "Live Summary Digest (Silent)",
-            NotificationManager.IMPORTANCE_LOW
+            "Live summary digest",
+            digestImportance
         ).apply {
-            description = "Single silent live rollup of non-important notifications held by your AI Agent."
-            setBypassDnd(true)
+            description = "A silent preview of held notifications."
             setSound(null, null)
             enableVibration(false)
             setShowBadge(false)
+            legacyDigestChannel?.let { lockscreenVisibility = it.lockscreenVisibility }
         }
 
         val voiceChannel = NotificationChannel(
@@ -48,15 +77,17 @@ class NotificationChannelsManager(private val context: Context) {
             "Active Voice Conversation",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Displayed while synchronous Gemini Live voice chat is active."
+            description = "Displayed while OpenAI Realtime voice chat is active."
             setSound(null, null)
             enableVibration(false)
         }
 
         notificationManager.createNotificationChannels(
-            listOf(urgentChannel, digestChannel, voiceChannel)
+            listOf(urgentChannel, quietUrgentChannel, digestChannel, voiceChannel)
         )
     }
+
+    fun canPostNotifications(): Boolean = notificationManager.areNotificationsEnabled()
 
     fun postUrgentBreakthrough(
         recordId: Long,
@@ -64,25 +95,23 @@ class NotificationChannelsManager(private val context: Context) {
         title: String,
         body: String,
         cachedActions: CachedNotificationActions?,
-        isErrorPassthrough: Boolean = false
+        sourcePostedAt: Long,
+        isErrorPassthrough: Boolean = false,
+        allowSound: Boolean = true
     ) {
         ensureChannelsCreated()
-
-        val fallbackIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val fallbackPending = PendingIntent.getActivity(
-            context,
-            recordId.toInt(),
-            fallbackIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
 
         val headerPrefix = if (isErrorPassthrough) "$appName (Offline Pass-Through)" else appName
         val extrasBundle = Bundle().apply {
             putLong(EXTRA_PIXEL_RECORD_ID, recordId)
+            putLong(EXTRA_PIXEL_SOURCE_POSTED_AT, sourcePostedAt)
         }
-        val builder = Notification.Builder(context, CHANNEL_URGENT)
+        val legacyId = findLegacyUrgentNotificationId(recordId)
+        val channel = selectUrgentChannel(
+            allowSound = allowSound && legacyId == null,
+            interruptionFilter = notificationManager.currentInterruptionFilter
+        )
+        val builder = Notification.Builder(context, channel)
             .setSmallIcon(R.drawable.ic_agent_shield)
             .setSubText(headerPrefix)
             .setContentTitle(title)
@@ -90,21 +119,78 @@ class NotificationChannelsManager(private val context: Context) {
             .setStyle(Notification.BigTextStyle().bigText(body))
             .setCategory(Notification.CATEGORY_MESSAGE)
             .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
             .addExtras(extrasBundle)
-            .setContentIntent(cachedActions?.contentIntent ?: fallbackPending)
+            .setUrgentActions(recordId, cachedActions)
 
-        // Preserve original app's inline RemoteInput quick-reply action if available
-        cachedActions?.replyAction?.let { nativeReply ->
-            builder.addAction(nativeReply)
+        if (channel == CHANNEL_URGENT_SILENT) {
+            builder.suppressUrgentAlert(recordId)
         }
 
-        val notificationId = URGENT_NOTIFICATION_BASE_ID + (recordId % 5000).toInt()
-        notificationManager.notify(notificationId, builder.build())
+        val notification = builder.build()
+        if (legacyId != null) {
+            notificationManager.notify(legacyId, notification)
+        } else {
+            notificationManager.notify(urgentNotificationTag(recordId), URGENT_NOTIFICATION_ID, notification)
+        }
+    }
+
+    fun updateUrgentActions(recordId: Long, cachedActions: CachedNotificationActions?) {
+        val tag = urgentNotificationTag(recordId)
+        val active = notificationManager.activeNotifications.firstOrNull {
+            (it.tag == tag && it.id == URGENT_NOTIFICATION_ID) ||
+                (it.tag == null && it.notification.extras?.getLong(EXTRA_PIXEL_RECORD_ID, -1L) == recordId)
+        } ?: return
+
+        ensureChannelsCreated()
+        val updated = Notification.Builder.recoverBuilder(context, active.notification)
+            .setChannelId(CHANNEL_URGENT_SILENT)
+            .setOnlyAlertOnce(true)
+            .setUrgentActions(recordId, cachedActions)
+            .suppressUrgentAlert(recordId)
+            .build()
+        notificationManager.notify(active.tag, active.id, updated)
     }
 
     fun cancelUrgentNotification(recordId: Long) {
-        val notificationId = URGENT_NOTIFICATION_BASE_ID + (recordId % 5000).toInt()
-        notificationManager.cancel(notificationId)
+        notificationManager.cancel(urgentNotificationTag(recordId), URGENT_NOTIFICATION_ID)
+        findLegacyUrgentNotificationId(recordId)?.let { notificationManager.cancel(it) }
+    }
+
+    private fun urgentNotificationTag(recordId: Long) = "urgent:$recordId"
+
+    private fun Notification.Builder.suppressUrgentAlert(recordId: Long): Notification.Builder =
+        setGroup(urgentNotificationTag(recordId)).setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
+
+    private fun Notification.Builder.setUrgentActions(
+        recordId: Long,
+        cachedActions: CachedNotificationActions?
+    ): Notification.Builder {
+        val reply = cachedActions?.replyAction
+        if (reply == null) setActions() else setActions(reply)
+        return setContentIntent(cachedActions?.contentIntent ?: openUrgentInAgent(recordId))
+    }
+
+    private fun openUrgentInAgent(recordId: Long): PendingIntent {
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            data = Uri.parse("pixelagent://urgent/$recordId")
+        }
+        return PendingIntent.getActivity(
+            context,
+            recordId.toInt(),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun findLegacyUrgentNotificationId(recordId: Long): Int? {
+        if (legacyUrgentChannel == null) return null
+        val legacyId = LEGACY_URGENT_BASE_ID + (recordId % 5000).toInt()
+        return notificationManager.activeNotifications.firstOrNull {
+            it.tag == null && it.id == legacyId &&
+                it.notification.extras?.getLong(EXTRA_PIXEL_RECORD_ID, -1L) == recordId
+        }?.id
     }
 
     fun refreshLiveSummaryNotification(
@@ -121,6 +207,7 @@ class NotificationChannelsManager(private val context: Context) {
 
         val openAppIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(MainActivity.EXTRA_OPEN_DIGEST, activeDigestItems.isNotEmpty())
         }
         val openAppPending = PendingIntent.getActivity(
             context,
@@ -144,45 +231,41 @@ class NotificationChannelsManager(private val context: Context) {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val headline: String
-        val expandedText: String
 
-        if (!degradedError.isNullOrBlank()) {
-            headline = "Agent Degraded — Direct messages passing through"
-            expandedText = buildString {
-                appendLine("Error: $degradedError")
-                if (activeDigestItems.isNotEmpty()) {
-                    appendLine()
-                    activeDigestItems.take(5).forEach { item ->
-                        appendLine("• ${item.appName}: ${item.summaryLine ?: item.title}")
-                    }
-                }
-            }.trim()
-        } else if (activeDigestItems.isEmpty()) {
-            headline = "All clear · Holding quiet watch"
-            expandedText = "Non-important notifications will be summarized silently here."
-        } else {
-            val distinctApps = activeDigestItems.map { it.appName }.distinct().take(3).joinToString(", ")
-            headline = "${activeDigestItems.size} held · $distinctApps"
-            expandedText = buildString {
-                activeDigestItems.take(6).forEach { item ->
-                    val bullet = item.summaryLine?.takeIf { it.isNotBlank() }
-                        ?: "${item.title}: ${item.body}".take(90)
-                    appendLine("• ${item.appName} — $bullet")
-                }
-                if (activeDigestItems.size > 6) {
-                    append("+${activeDigestItems.size - 6} more in workspace")
-                }
-            }.trim()
+        val count = activeDigestItems.size
+        val headline = when {
+            count > 0 -> if (count == 1) "1 held notification" else "$count held notifications"
+            !degradedError.isNullOrBlank() -> "Triage unavailable"
+            else -> "All clear"
+        }
+        val preview = activeDigestItems.take(DIGEST_PREVIEW_LIMIT).map { item ->
+            val bullet = item.summaryLine?.takeIf { it.isNotBlank() } ?: item.title
+            "${item.appName} · $bullet"
+        }
+        val contentText = when {
+            !degradedError.isNullOrBlank() -> "Triage unavailable. Direct messages are passing through."
+            preview.isNotEmpty() -> preview.first()
+            else -> "Held notifications will appear here."
+        }
+        val expandedStyle = Notification.InboxStyle().apply {
+            if (!degradedError.isNullOrBlank()) addLine("Triage unavailable")
+            preview.forEach { addLine(it) }
+            if (preview.isEmpty()) addLine(degradedError ?: contentText)
+            if (count > 0) {
+                val remaining = count - preview.size
+                setSummaryText(if (remaining > 0) "$remaining more · Open full digest" else "Open full digest")
+            }
         }
 
         val builder = Notification.Builder(context, CHANNEL_LIVE_SUMMARY)
             .setSmallIcon(R.drawable.ic_agent_shield)
             .setContentTitle(headline)
-            .setContentText(expandedText.lineSequence().firstOrNull().orEmpty())
-            .setStyle(Notification.BigTextStyle().bigText(expandedText))
+            .setContentText(contentText)
+            .setStyle(expandedStyle)
             .setOngoing(gatekeeperEnabled)
             .setOnlyAlertOnce(true)
+            .setGroup(CHANNEL_LIVE_SUMMARY)
+            .setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
             .setContentIntent(openAppPending)
             .addAction(
                 Notification.Action.Builder(
@@ -244,14 +327,27 @@ class NotificationChannelsManager(private val context: Context) {
     }
 
     companion object {
-        const val CHANNEL_URGENT = "urgent_breakthrough"
-        const val CHANNEL_LIVE_SUMMARY = "live_summary_digest"
+        internal const val CHANNEL_URGENT = "important_alerts"
+        internal const val CHANNEL_URGENT_SILENT = "silent_important_alerts"
+        const val CHANNEL_LIVE_SUMMARY = "live_digest"
         const val CHANNEL_VOICE_FGS = "voice_session_fgs"
 
         const val LIVE_SUMMARY_NOTIFICATION_ID = 4100
         const val VOICE_FGS_NOTIFICATION_ID = 4101
         const val EXTRA_PIXEL_RECORD_ID = "pixel_agent_record_id"
-        private const val URGENT_NOTIFICATION_BASE_ID = 5000
+        const val EXTRA_PIXEL_SOURCE_POSTED_AT = "pixel_agent_source_posted_at"
+        private const val URGENT_NOTIFICATION_ID = 4102
+        private const val LEGACY_URGENT_BASE_ID = 5000
+        private const val LEGACY_CHANNEL_URGENT = "urgent_breakthrough"
+        private const val LEGACY_CHANNEL_LIVE_SUMMARY = "live_summary_digest"
+        private const val DIGEST_PREVIEW_LIMIT = 4
+
+        internal fun selectUrgentChannel(allowSound: Boolean, interruptionFilter: Int): String =
+            if (allowSound && interruptionFilter == NotificationManager.INTERRUPTION_FILTER_ALL) {
+                CHANNEL_URGENT
+            } else {
+                CHANNEL_URGENT_SILENT
+            }
 
         fun createBackgroundAllowedActivityPendingIntent(
             context: Context,

@@ -20,7 +20,6 @@ import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.NotificationsActive
-import androidx.compose.material.icons.outlined.ShieldMoon
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -52,6 +51,7 @@ fun OnboardingCard(
     isValidatingKey: Boolean,
     permissions: PermissionReadinessState,
     onValidateAndSaveKey: (String) -> Unit,
+    onRequestNotificationPermission: () -> Unit,
     onRequestRuntimePermissions: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -72,23 +72,16 @@ fun OnboardingCard(
                 .padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = "Finish Pixel Gatekeeper Setup",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    text = "Complete these once—this card disappears permanently as soon as Gatekeeper is armed.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
+            Text(
+                text = "Finish Pixel Gatekeeper Setup",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
 
-            // Step 1: Gemini API Key
+            // Step 1: OpenAI API Key
             SetupStepRow(
                 icon = Icons.Outlined.Key,
-                title = "1. Gemini API Key",
+                title = "1. OpenAI API Key",
                 subtitle = if (hasApiKey) {
                     "Stored encrypted in Android Keystore"
                 } else {
@@ -157,7 +150,7 @@ fun OnboardingCard(
                             onValueChange = { manualKeyText = it },
                             modifier = Modifier.weight(1f),
                             singleLine = true,
-                            label = { Text("Gemini API Key") },
+                            label = { Text("OpenAI API Key") },
                             visualTransformation = PasswordVisualTransformation()
                         )
                         Button(
@@ -175,11 +168,11 @@ fun OnboardingCard(
             // Step 2: Notification Listener
             SetupStepRow(
                 icon = Icons.Outlined.NotificationsActive,
-                title = "2. Notification Interception",
+                title = "2. Notification access",
                 subtitle = if (permissions.listenerEnabled) {
-                    "Intercepting & triaging incoming notifications"
+                    "Gatekeeper can review incoming notifications"
                 } else {
-                    "Allow Pixel AI Gatekeeper to read & clear raw notifications"
+                    "Allows Gatekeeper to review notifications and move routine alerts into the summary"
                 },
                 completed = permissions.listenerEnabled,
                 trailing = {
@@ -200,26 +193,14 @@ fun OnboardingCard(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-            // Step 3: Modes / Do Not Disturb Policy
             SetupStepRow(
-                icon = Icons.Outlined.ShieldMoon,
-                title = "3. Default-Silent DND (Calls Exempt)",
-                subtitle = if (permissions.dndPolicyGranted) {
-                    "Unvetted apps muted; Pixel Call Screen & Alarms exempt"
-                } else {
-                    "Grant Modes access so only important alerts ring through"
-                },
-                completed = permissions.dndPolicyGranted,
+                icon = Icons.Outlined.NotificationsActive,
+                title = "3. Pixel Agent notifications",
+                subtitle = "Allows urgent alerts and the notification summary. Android Do Not Disturb still applies.",
+                completed = permissions.notificationsGranted,
                 trailing = {
-                    if (!permissions.dndPolicyGranted) {
-                        FilledTonalButton(
-                            onClick = {
-                                context.startActivity(
-                                    Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
-                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                )
-                            }
-                        ) {
+                    if (!permissions.notificationsGranted) {
+                        FilledTonalButton(onClick = onRequestNotificationPermission) {
                             Text("Allow")
                         }
                     }
@@ -227,7 +208,6 @@ fun OnboardingCard(
             )
 
             val allRuntimeGranted = permissions.micGranted &&
-                permissions.notificationsGranted &&
                 permissions.contactsGranted &&
                 permissions.smsGranted &&
                 permissions.callLogGranted &&

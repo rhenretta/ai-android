@@ -13,9 +13,9 @@ import com.personal.pixelagent.gatekeeper.ActionIntentCache
 import com.personal.pixelagent.gatekeeper.NotificationChannelsManager
 import com.personal.pixelagent.gatekeeper.NotificationTriageEngine
 import com.personal.pixelagent.gatekeeper.ZenModeController
-import com.personal.pixelagent.network.GeminiEmbeddingClient
-import com.personal.pixelagent.network.GeminiInteractionsClient
-import com.personal.pixelagent.network.GeminiVoicesClient
+import com.personal.pixelagent.network.OpenAiEmbeddingClient
+import com.personal.pixelagent.network.OpenAiResponsesClient
+import com.personal.pixelagent.network.OpenAiVoiceCatalog
 import com.personal.pixelagent.observability.TraceLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -40,20 +40,17 @@ class AppContainer(context: Context) {
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
-    val embeddingClient: GeminiEmbeddingClient = GeminiEmbeddingClient(
+    val embeddingClient: OpenAiEmbeddingClient = OpenAiEmbeddingClient(
         httpClient = httpClient,
         apiKeyProvider = { settingsStore.getApiKeyOrThrow() }
     )
 
-    val interactionsClient: GeminiInteractionsClient = GeminiInteractionsClient(
+    val interactionsClient: OpenAiResponsesClient = OpenAiResponsesClient(
         httpClient = httpClient,
         apiKeyProvider = { settingsStore.getApiKeyOrThrow() }
     )
 
-    val voicesClient: GeminiVoicesClient = GeminiVoicesClient(
-        httpClient = httpClient,
-        apiKeyProvider = { settingsStore.getApiKeyOrThrow() }
-    )
+    val voicesClient = OpenAiVoiceCatalog()
 
     val memoryRepository: MemoryRepository = MemoryRepository(
         dao = database.agentDao(),
@@ -105,7 +102,6 @@ class AppContainer(context: Context) {
         contextEngine = contextEngine,
         actionIntentCache = actionIntentCache,
         channelsManager = channelsManager,
-        zenModeController = zenModeController,
         traceLogger = traceLogger
     )
 

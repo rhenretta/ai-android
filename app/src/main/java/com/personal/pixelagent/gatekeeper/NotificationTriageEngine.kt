@@ -11,11 +11,16 @@ import com.personal.pixelagent.data.local.NotificationRecordEntity
 import com.personal.pixelagent.data.local.TriageTier
 import com.personal.pixelagent.data.memory.MemoryRepository
 import com.personal.pixelagent.data.settings.SecureSettingsStore
-import com.personal.pixelagent.network.GeminiInteractionsClient
+import com.personal.pixelagent.network.OpenAiResponsesClient
 import com.personal.pixelagent.observability.TraceLogger
 import com.personal.pixelagent.widget.AgentVoiceWidgetProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.time.Instant
@@ -34,7 +39,8 @@ data class CapturedNotificationPayload(
     val title: String,
     val body: String,
     val messagingThreadLines: List<String>,
-    val postedAt: Long
+    val postedAt: Long,
+    val allowSound: Boolean
 )
 
 class NotificationTriageEngine(
@@ -44,7 +50,7 @@ class NotificationTriageEngine(
     private val contextEngine: CommunicationContextEngine,
     private val seenMessageTracker: SeenMessageTracker,
     private val memoryRepository: MemoryRepository,
-    private val interactionsClient: GeminiInteractionsClient,
+    private val interactionsClient: OpenAiResponsesClient,
     private val actionIntentCache: ActionIntentCache,
     private val channelsManager: NotificationChannelsManager,
     private val traceLogger: TraceLogger
@@ -53,32 +59,77 @@ class NotificationTriageEngine(
     private val clockFmt: DateTimeFormatter =
         DateTimeFormatter.ofPattern("EEEE, MMM d, yyyy h:mm a z", Locale.US)
 
+    private val routingMutex = Mutex()
+
     suspend fun evaluateAndRoute(payload: CapturedNotificationPayload) {
         val startedNanos = System.nanoTime()
+        val threadJson = json.encodeToString(payload.messagingThreadLines)
+        val latest = dao.getLatestNotificationForKey(payload.sbnKey)
+        if (latest != null && latest.postedAt > payload.postedAt) return
+        if (latest != null && latest.errorContext == null &&
+            (!latest.clearedFromDigest || latest.postedAt == payload.postedAt) &&
+            latest.title == payload.title && latest.body == payload.body && latest.sender == payload.sender &&
+            latest.threadMessagesJson == threadJson && latest.category == payload.category &&
+            latest.shortcutId == payload.shortcutId
+        ) {
+            actionIntentCache.bindRecordId(latest.id, payload.sbnKey)
+            if (!latest.clearedFromDigest && latest.tier.showsUrgentAlert()) {
+                routingMutex.withLock {
+                    if (dao.getNotificationById(latest.id) == latest) {
+                        channelsManager.updateUrgentActions(latest.id, actionIntentCache.getByRecordId(latest.id))
+                    }
+                }
+            }
+            return
+        }
+
         val senderKey = CommunicationContextEngine.buildSenderKey(
             payload.packageName,
             payload.shortcutId,
             payload.sender.ifBlank { payload.title }
         )
-
-        // Fast-path: If user already has this exact conversation open on the unlocked screen, skip buzzing & API call
-        if (
-            seenMessageTracker.isConversationCurrentlyOpenOnScreen(
-                packageName = payload.packageName,
-                sender = payload.sender,
-                title = payload.title,
-                appName = payload.appName
-            )
-        ) {
+        val alreadyOpen = isConversationOpen(payload)
+        if (!alreadyOpen) {
             actionIntentCache.recordEngagement(
                 senderKey = senderKey,
                 packageName = payload.packageName,
                 displayName = payload.sender.ifBlank { payload.title },
-                inboundSeen = true,
-                opened = true
+                inboundSeen = true
             )
-            val rationale = "Conversation thread is already open in the foreground; suppressed redundant alert."
-            val recordId = dao.insertNotificationRecord(
+        }
+
+        val triageModel = settingsStore.getTriageModel()
+        val effort = settingsStore.getTriageThinkingLevel()
+        val decision = if (alreadyOpen) {
+            Decision(
+                TriageTier.URGENT,
+                "Conversation thread is already open in the foreground.",
+                summaryLine = null
+            )
+        } else {
+            try {
+                val verdict = requestVerdict(payload, triageModel, effort)
+                Decision(verdict.tier, verdict.rationale, verdict.summaryBullet, verdict.urgentTitle, verdict.urgentBody)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                val error = failure.message ?: failure::class.java.simpleName
+                val isDirect = payload.category == Notification.CATEGORY_MESSAGE || payload.isConversationShortcut
+                val fallbackTier = if (isDirect) TriageTier.PASSTHROUGH_ERROR else TriageTier.SUMMARY
+                Decision(
+                    fallbackTier,
+                    "Triage unavailable. Used the notification's Android metadata for fallback routing.",
+                    summaryLine = "[Untriaged] \${payload.title}: \${payload.body}",
+                    error = error,
+                    failure = failure
+                )
+            }
+        }
+
+        routingMutex.withLock {
+            currentCoroutineContext().ensureActive()
+            val opened = alreadyOpen || isConversationOpen(payload)
+            val saved = dao.saveNotificationUpdate(
                 NotificationRecordEntity(
                     sbnKey = payload.sbnKey,
                     shortcutId = payload.shortcutId,
@@ -87,56 +138,126 @@ class NotificationTriageEngine(
                     sender = payload.sender,
                     title = payload.title,
                     body = payload.body,
-                    threadMessagesJson = json.encodeToString(payload.messagingThreadLines),
+                    threadMessagesJson = threadJson,
                     category = payload.category,
                     postedAt = payload.postedAt,
-                    reasoningRationale = rationale,
-                    tier = TriageTier.URGENT,
-                    summaryLine = "${payload.title}: ${payload.body}".take(85),
-                    clearedFromDigest = true
+                    reasoningRationale = decision.rationale,
+                    tier = decision.tier,
+                    summaryLine = decision.summaryLine?.takeIf { it.isNotBlank() } ?: "\${payload.title}: \${payload.body}",
+                    clearedFromDigest = opened,
+                    errorContext = decision.error
                 )
-            )
+            ) ?: return@withLock
+            val recordId = saved.recordId
+            val previous = saved.previous
+            val showUrgent = !opened && decision.tier.showsUrgentAlert()
+            saved.superseded.filter { it.tier.showsUrgentAlert() }.forEach {
+                channelsManager.cancelUrgentNotification(it.id)
+            }
             actionIntentCache.bindRecordId(recordId, payload.sbnKey)
-            if (!settingsStore.isPrivateModeActive()) {
-                traceLogger.logDecision(
-                    subsystem = "GATEKEEPER",
-                    eventType = "SUPPRESSED_ALREADY_OPEN_THREAD",
-                    reasoningRationale = rationale,
-                    decisionPayload = "id=$recordId app=${payload.appName} title=${payload.title}"
+
+            if (showUrgent) {
+                channelsManager.postUrgentBreakthrough(
+                    recordId = recordId,
+                    appName = payload.appName,
+                    title = decision.urgentTitle?.takeIf { it.isNotBlank() } ?: payload.title,
+                    body = decision.urgentBody?.takeIf { it.isNotBlank() } ?: payload.body,
+                    cachedActions = actionIntentCache.getByRecordId(recordId),
+                    isErrorPassthrough = decision.tier == TriageTier.PASSTHROUGH_ERROR,
+                    allowSound = payload.allowSound && previous?.tier?.showsUrgentAlert() != true,
+                    sourcePostedAt = payload.postedAt
+                )
+            } else if (previous?.tier?.showsUrgentAlert() == true) {
+                channelsManager.cancelUrgentNotification(recordId)
+            }
+
+            val oldError = settingsStore.state.value.lastDegradedError
+            if (!alreadyOpen && oldError != decision.error) {
+                settingsStore.setLastDegradedError(decision.error)
+            }
+            if (previous?.tier == TriageTier.SUMMARY || (!opened && decision.tier == TriageTier.SUMMARY) ||
+                saved.superseded.any { it.tier == TriageTier.SUMMARY } ||
+                oldError != settingsStore.state.value.lastDegradedError
+            ) {
+                refreshDigest()
+            }
+            AgentVoiceWidgetProvider.requestRefresh(context)
+
+            if (opened) {
+                actionIntentCache.recordEngagement(
+                    senderKey = senderKey,
+                    packageName = payload.packageName,
+                    displayName = payload.sender.ifBlank { payload.title },
+                    inboundSeen = alreadyOpen,
+                    opened = true
                 )
             }
-            return
+            if (decision.failure != null) {
+                traceLogger.logError(
+                    subsystem = "TRIAGE",
+                    eventType = "TRIAGE_FAILURE_FAIL_OPEN",
+                    contextMessage = "Failed to triage notification from \${payload.appName} (\${payload.title})",
+                    throwable = decision.failure
+                )
+            } else if (!alreadyOpen || !settingsStore.isPrivateModeActive()) {
+                val elapsedMs = (System.nanoTime() - startedNanos) / 1_000_000L
+                traceLogger.logDecision(
+                    subsystem = if (alreadyOpen) "GATEKEEPER" else "TRIAGE",
+                    eventType = if (alreadyOpen) "SUPPRESSED_ALREADY_OPEN_THREAD" else "NOTIFICATION_VERDICT",
+                    reasoningRationale = decision.rationale,
+                    decisionPayload = "id=$recordId tier=\${decision.tier.name} latency=\${elapsedMs}ms model=$triageModel effort=$effort app=\${payload.appName} title=\${payload.title}"
+                )
+            }
         }
+    }
 
-        actionIntentCache.recordEngagement(
-            senderKey = senderKey,
+    suspend fun releaseToSource(key: String, postedAt: Long) = routingMutex.withLock {
+        val retired = dao.retireNotificationVersions(key, postedAt)
+        retired.filter { it.tier.showsUrgentAlert() }.forEach { channelsManager.cancelUrgentNotification(it.id) }
+        if (retired.any { it.tier == TriageTier.SUMMARY }) {
+            refreshDigest()
+            AgentVoiceWidgetProvider.requestRefresh(context)
+        }
+    }
+
+    private suspend fun refreshDigest() {
+        channelsManager.refreshLiveSummaryNotification(
+            activeDigestItems = dao.getActiveDigestItems(),
+            gatekeeperEnabled = settingsStore.isGatekeeperEnabled(),
+            degradedError = settingsStore.state.value.lastDegradedError
+        )
+    }
+
+    private fun isConversationOpen(payload: CapturedNotificationPayload): Boolean =
+        seenMessageTracker.isConversationCurrentlyOpenOnScreen(
             packageName = payload.packageName,
-            displayName = payload.sender.ifBlank { payload.title },
-            inboundSeen = true
+            sender = payload.sender,
+            title = payload.title,
+            appName = payload.appName
         )
 
-        try {
-            val (dossier, memoryContext) = coroutineScope {
-                val dossierJob = async {
-                    contextEngine.buildDossier(
-                        packageName = payload.packageName,
-                        senderRaw = payload.sender,
-                        titleRaw = payload.title,
-                        shortcutId = payload.shortcutId
-                    )
-                }
-                val memJob = async {
-                    val queryForMemory = "${payload.appName} ${payload.sender} ${payload.title} ${payload.body}".trim()
-                    memoryRepository.retrieveContext(queryForMemory, topK = 8)
-                }
-                dossierJob.await() to memJob.await()
-            }
-
-            val formattedLocalTime = clockFmt.format(
-                Instant.ofEpochMilli(payload.postedAt).atZone(ZoneId.systemDefault())
+    private suspend fun requestVerdict(
+        payload: CapturedNotificationPayload,
+        model: String,
+        effort: String
+    ): TriageVerdict = coroutineScope {
+        val dossier = async {
+            contextEngine.buildDossier(
+                packageName = payload.packageName,
+                senderRaw = payload.sender,
+                titleRaw = payload.title,
+                shortcutId = payload.shortcutId
             )
-            val prompt = TriageContract.buildTriagePrompt(
-                localTimeFormatted = formattedLocalTime,
+        }
+        val memories = async {
+            val query = "\${payload.appName} \${payload.sender} \${payload.title} \${payload.body}".trim()
+            memoryRepository.retrieveContext(query, topK = 8)
+        }
+        val raw = interactionsClient.generateStructuredJson(
+            model = model,
+            systemInstruction = TriageContract.BASELINE_SYSTEM_INSTRUCTION,
+            userPrompt = TriageContract.buildTriagePrompt(
+                localTimeFormatted = clockFmt.format(Instant.ofEpochMilli(payload.postedAt).atZone(ZoneId.systemDefault())),
                 appName = payload.appName,
                 packageName = payload.packageName,
                 category = payload.category,
@@ -144,172 +265,28 @@ class NotificationTriageEngine(
                 title = payload.title,
                 body = payload.body,
                 messagingThreadLines = payload.messagingThreadLines,
-                communicationDossierText = dossier.formatForPrompt(),
-                memoryContextText = memoryContext.formatForPrompt()
-            )
-
-            val triageModel = settingsStore.getTriageModel()
-            val triageThinkingLevel = settingsStore.getTriageThinkingLevel()
-            val rawVerdictJson = interactionsClient.generateStructuredJson(
-                model = triageModel,
-                systemInstruction = TriageContract.BASELINE_SYSTEM_INSTRUCTION,
-                userPrompt = prompt,
-                jsonSchema = TriageContract.JSON_SCHEMA,
-                thinkingLevel = triageThinkingLevel
-            )
-
-            val verdict = json.decodeFromString(TriageVerdict.serializer(), rawVerdictJson)
-            if (verdict.rationale.isBlank()) {
-                throw IllegalStateException("Triage model violated Rationale-First contract (blank rationale).")
-            }
-
-            val elapsedMs = (System.nanoTime() - startedNanos) / 1_000_000L
-
-            // Clear any prior degraded error state upon successful triage
-            val wasDegraded = settingsStore.state.value.lastDegradedError != null
-            if (wasDegraded) {
-                settingsStore.setLastDegradedError(null)
-            }
-
-            traceLogger.logDecision(
-                subsystem = "TRIAGE",
-                eventType = "NOTIFICATION_VERDICT",
-                reasoningRationale = verdict.rationale,
-                decisionPayload = "tier=${verdict.tier.name} latency=${elapsedMs}ms model=$triageModel thinking=$triageThinkingLevel app=${payload.appName} title=${payload.title}"
-            )
-
-            val resolvedTier = if (verdict.tier == TriageTier.PASSTHROUGH_ERROR) TriageTier.URGENT else verdict.tier
-            val openedMidFlight = seenMessageTracker.isConversationCurrentlyOpenOnScreen(
-                packageName = payload.packageName,
-                sender = payload.sender,
-                title = payload.title,
-                appName = payload.appName
-            )
-
-            val recordId = dao.insertNotificationRecord(
-                NotificationRecordEntity(
-                    sbnKey = payload.sbnKey,
-                    shortcutId = payload.shortcutId,
-                    packageName = payload.packageName,
-                    appName = payload.appName,
-                    sender = payload.sender,
-                    title = payload.title,
-                    body = payload.body,
-                    threadMessagesJson = json.encodeToString(payload.messagingThreadLines),
-                    category = payload.category,
-                    postedAt = payload.postedAt,
-                    reasoningRationale = verdict.rationale,
-                    tier = resolvedTier,
-                    summaryLine = verdict.summaryBullet ?: "${payload.title}: ${payload.body}".take(85),
-                    clearedFromDigest = openedMidFlight
-                )
-            )
-            actionIntentCache.bindRecordId(recordId, payload.sbnKey)
-
-            if (openedMidFlight) {
-                actionIntentCache.recordEngagement(
-                    senderKey = senderKey,
-                    packageName = payload.packageName,
-                    displayName = payload.sender.ifBlank { payload.title },
-                    opened = true
-                )
-                return
-            }
-
-            when (resolvedTier) {
-                TriageTier.URGENT -> {
-                    val cached = actionIntentCache.getByRecordId(recordId)
-                    channelsManager.postUrgentBreakthrough(
-                        recordId = recordId,
-                        appName = payload.appName,
-                        title = verdict.urgentTitle?.takeIf { it.isNotBlank() } ?: payload.title,
-                        body = verdict.urgentBody?.takeIf { it.isNotBlank() } ?: payload.body,
-                        cachedActions = cached,
-                        isErrorPassthrough = false
-                    )
-                    if (wasDegraded) {
-                        val activeDigest = dao.getActiveDigestItems()
-                        channelsManager.refreshLiveSummaryNotification(
-                            activeDigestItems = activeDigest,
-                            gatekeeperEnabled = settingsStore.isGatekeeperEnabled(),
-                            degradedError = null
-                        )
-                    }
-                }
-                TriageTier.SUMMARY -> {
-                    val activeDigest = dao.getActiveDigestItems()
-                    channelsManager.refreshLiveSummaryNotification(
-                        activeDigestItems = activeDigest,
-                        gatekeeperEnabled = settingsStore.isGatekeeperEnabled(),
-                        degradedError = null
-                    )
-                }
-                TriageTier.SPAM, TriageTier.PASSTHROUGH_ERROR -> {
-                    if (wasDegraded) {
-                        val activeDigest = dao.getActiveDigestItems()
-                        channelsManager.refreshLiveSummaryNotification(
-                            activeDigestItems = activeDigest,
-                            gatekeeperEnabled = settingsStore.isGatekeeperEnabled(),
-                            degradedError = null
-                        )
-                    }
-                }
-            }
-
-            AgentVoiceWidgetProvider.requestRefresh(context)
-        } catch (t: Throwable) {
-            // Explicit Fail-Fast & Fail-Open Visibility: NEVER conceal errors or drop human alerts silently
-            val errorMsg = t.message ?: t::class.java.simpleName
-            settingsStore.setLastDegradedError(errorMsg)
-            traceLogger.logError(
-                subsystem = "TRIAGE",
-                eventType = "TRIAGE_FAILURE_FAIL_OPEN",
-                contextMessage = "Failed to triage notification from ${payload.appName} (${payload.title})",
-                throwable = t
-            )
-
-            val isDirectCommunication = payload.category == Notification.CATEGORY_MESSAGE || payload.isConversationShortcut
-            val fallbackTier = if (isDirectCommunication) TriageTier.PASSTHROUGH_ERROR else TriageTier.SUMMARY
-
-            val recordId = dao.insertNotificationRecord(
-                NotificationRecordEntity(
-                    sbnKey = payload.sbnKey,
-                    shortcutId = payload.shortcutId,
-                    packageName = payload.packageName,
-                    appName = payload.appName,
-                    sender = payload.sender,
-                    title = payload.title,
-                    body = payload.body,
-                    threadMessagesJson = json.encodeToString(payload.messagingThreadLines),
-                    category = payload.category,
-                    postedAt = payload.postedAt,
-                    reasoningRationale = "Triage API unavailable ($errorMsg). Explicit fail-open policy applied.",
-                    tier = fallbackTier,
-                    summaryLine = "[Untriaged] ${payload.title}: ${payload.body}".take(85),
-                    clearedFromDigest = false,
-                    errorContext = errorMsg
-                )
-            )
-            actionIntentCache.bindRecordId(recordId, payload.sbnKey)
-
-            if (isDirectCommunication) {
-                channelsManager.postUrgentBreakthrough(
-                    recordId = recordId,
-                    appName = payload.appName,
-                    title = payload.title,
-                    body = payload.body,
-                    cachedActions = actionIntentCache.getByRecordId(recordId),
-                    isErrorPassthrough = true
-                )
-            }
-
-            val activeDigest = dao.getActiveDigestItems()
-            channelsManager.refreshLiveSummaryNotification(
-                activeDigestItems = activeDigest,
-                gatekeeperEnabled = settingsStore.isGatekeeperEnabled(),
-                degradedError = errorMsg
-            )
-            AgentVoiceWidgetProvider.requestRefresh(context)
+                communicationDossierText = dossier.await().formatForPrompt(),
+                memoryContextText = memories.await().formatForPrompt()
+            ),
+            jsonSchema = TriageContract.JSON_SCHEMA,
+            thinkingLevel = effort
+        )
+        val verdict = json.decodeFromString(TriageVerdict.serializer(), raw)
+        check(verdict.rationale.isNotBlank() && verdict.tier != TriageTier.PASSTHROUGH_ERROR) {
+            "Invalid notification triage verdict."
         }
+        verdict
     }
+
+    private fun TriageTier.showsUrgentAlert() = this == TriageTier.URGENT || this == TriageTier.PASSTHROUGH_ERROR
+
+    private data class Decision(
+        val tier: TriageTier,
+        val rationale: String,
+        val summaryLine: String?,
+        val urgentTitle: String? = null,
+        val urgentBody: String? = null,
+        val error: String? = null,
+        val failure: Exception? = null
+    )
 }

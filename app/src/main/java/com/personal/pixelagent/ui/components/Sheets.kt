@@ -64,7 +64,8 @@ import com.personal.pixelagent.data.local.NotificationRecordEntity
 import com.personal.pixelagent.data.local.TraceLogEntity
 import com.personal.pixelagent.data.local.TriageTier
 import com.personal.pixelagent.data.settings.AgentSettingsSnapshot
-import com.personal.pixelagent.network.GeminiVoicesClient
+import com.personal.pixelagent.data.settings.SecureSettingsStore
+import com.personal.pixelagent.network.OpenAiVoiceCatalog
 import com.personal.pixelagent.ui.PermissionReadinessState
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -416,7 +417,7 @@ fun SpamVaultSheet(
             }
 
             Text(
-                text = "Silently archived items that never buzzed or cluttered your summary. Rescue any false positive in one tap to teach the Gatekeeper.",
+                text = "Notifications classified as spam. Rescue an item to correct how Gatekeeper treats similar notifications.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -529,7 +530,6 @@ fun SettingsTraceSheet(
     recentTraces: List<TraceLogEntity>,
     onToggleGatekeeper: () -> Unit,
     onTogglePrivateMode: () -> Unit,
-    onSetSleepStrictCalls: (Boolean) -> Unit,
     onSetTriageModel: (String) -> Unit,
     onSetTriageThinkingLevel: (String) -> Unit,
     onSelectVoice: (String) -> Unit,
@@ -543,7 +543,7 @@ fun SettingsTraceSheet(
     var showAllVoices by rememberSaveable { mutableStateOf(false) }
 
     val voicesToDisplay = remember(showAllVoices) {
-        if (showAllVoices) GeminiVoicesClient.STUDIO_VOICES else GeminiVoicesClient.STUDIO_VOICES.take(8)
+        if (showAllVoices) OpenAiVoiceCatalog.BUILT_IN_VOICES else OpenAiVoiceCatalog.BUILT_IN_VOICES.take(8)
     }
 
     ModalBottomSheet(
@@ -566,7 +566,6 @@ fun SettingsTraceSheet(
                 )
             }
 
-            // Gatekeeper & Call Screen Exemption Section
             item {
                 Surface(
                     shape = RoundedCornerShape(18.dp),
@@ -584,44 +583,19 @@ fun SettingsTraceSheet(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Default-Silent Gatekeeper",
+                                    text = "Notification Gatekeeper",
                                     style = MaterialTheme.typography.titleSmall
                                 )
                                 Text(
-                                    text = "Silences unvetted apps while exempting Phone Calls (Pixel Call Screen), Alarms & Media",
+                                    text = "Summarizes routine alerts. Android Do Not Disturb and ringer settings govern urgent alert sounds.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                             Spacer(Modifier.width(12.dp))
                             Switch(
-                                checked = settings.gatekeeperEnabled && permissions.dndPolicyGranted,
+                                checked = settings.gatekeeperEnabled,
                                 onCheckedChange = { onToggleGatekeeper() }
-                            )
-                        }
-
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Overnight Starred Calls Only",
-                                    style = MaterialTheme.typography.titleSmall
-                                )
-                                Text(
-                                    text = "Restrict phone call ringers to Starred Contacts & repeat callers inside 15m",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Switch(
-                                checked = settings.sleepStrictCalls,
-                                onCheckedChange = onSetSleepStrictCalls
                             )
                         }
 
@@ -638,7 +612,7 @@ fun SettingsTraceSheet(
                                     style = MaterialTheme.typography.titleSmall
                                 )
                                 Text(
-                                    text = "Ask by voice/text or toggle here. Exiting permanently deletes everything from entry through exit.",
+                                    text = "Ask by voice/text or toggle here. Exiting deletes the local session from entry through exit.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -658,7 +632,7 @@ fun SettingsTraceSheet(
                                 style = MaterialTheme.typography.titleSmall
                             )
                             Text(
-                                text = "Real chain-of-thought reasoning verifies both sender identity and topic scope so sender-specific rules are never misapplied.",
+                                text = "Triage checks sender identity and topic scope before applying a sender-specific rule.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -667,8 +641,8 @@ fun SettingsTraceSheet(
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 val triageOptions = listOf(
-                                    "gemini-3.8-flash" to "3.8 Flash · Smart & Fast",
-                                    "gemini-3.5-flash-lite" to "3.5 Flash-Lite · Light"
+                                    SecureSettingsStore.DEFAULT_TRIAGE_MODEL to "GPT-6.1 Terra",
+                                    SecureSettingsStore.LIGHT_TRIAGE_MODEL to "GPT-6 Luna"
                                 )
                                 triageOptions.forEach { (modelId, label) ->
                                     val selected = settings.triageModel == modelId
@@ -766,15 +740,14 @@ fun SettingsTraceSheet(
                                         }
                                     } else null,
                                     label = {
-                                        val tag = voice.persona ?: voice.gender.orEmpty()
-                                        Text("${voice.label} · $tag")
+                                        Text("${voice.label} · ${voice.persona}")
                                     }
                                 )
                             }
                         }
 
                         TextButton(onClick = { showAllVoices = !showAllVoices }) {
-                            Text(if (showAllVoices) "Show fewer voices" else "Show all ${GeminiVoicesClient.STUDIO_VOICES.size} Studio voices")
+                            Text(if (showAllVoices) "Show fewer voices" else "Show all ${OpenAiVoiceCatalog.BUILT_IN_VOICES.size} Realtime voices")
                         }
                     }
                 }

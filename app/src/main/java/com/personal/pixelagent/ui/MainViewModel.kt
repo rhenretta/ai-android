@@ -19,7 +19,7 @@ import com.personal.pixelagent.data.local.TurnModality
 import com.personal.pixelagent.data.local.UndoActionType
 import com.personal.pixelagent.data.settings.AgentSettingsSnapshot
 import com.personal.pixelagent.gatekeeper.GatekeeperNotificationListener
-import com.personal.pixelagent.network.GeminiVoicesClient
+import com.personal.pixelagent.network.OpenAiResponsesClient
 import com.personal.pixelagent.voice.LiveVoiceForegroundService
 import com.personal.pixelagent.voice.LiveVoiceSessionState
 import com.personal.pixelagent.widget.AgentVoiceWidgetProvider
@@ -43,7 +43,6 @@ import java.util.UUID
 
 data class PermissionReadinessState(
     val listenerEnabled: Boolean = false,
-    val dndPolicyGranted: Boolean = false,
     val accessibilityEnabled: Boolean = false,
     val micGranted: Boolean = false,
     val notificationsGranted: Boolean = false,
@@ -53,7 +52,7 @@ data class PermissionReadinessState(
     val calendarGranted: Boolean = false
 ) {
     val coreGatekeeperReady: Boolean
-        get() = listenerEnabled && dndPolicyGranted
+        get() = listenerEnabled && notificationsGranted
 }
 
 private data class TransientUiFlags(
@@ -78,7 +77,6 @@ data class MainUiState(
     val bannerError: String?,
     val ephemeralPrivateNotice: String?
 ) {
-    /** Setup card vanishes permanently once API key + Notification Listener + DND Policy are active. */
     val showSetupCard: Boolean
         get() = !settings.hasApiKey || !permissions.coreGatekeeperReady
 }
@@ -160,13 +158,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     fun refreshPermissions() {
-        val updated = readPermissionsSnapshot()
-        permissionsFlow.value = updated
-        if (updated.dndPolicyGranted) {
-            viewModelScope.launch {
-                container.zenModeController.syncGatekeeperRule()
-                AgentVoiceWidgetProvider.requestRefresh(app)
-            }
+        permissionsFlow.value = readPermissionsSnapshot()
+        viewModelScope.launch {
+            container.zenModeController.removeLegacyGatekeeperRule()
+            AgentVoiceWidgetProvider.requestRefresh(app)
         }
     }
 
@@ -187,22 +182,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun validateAndSaveApiKey(rawKey: String, onSuccess: () -> Unit = {}) {
         val candidate = rawKey.trim()
         if (candidate.isEmpty()) {
-            transientFlags.update { it.copy(bannerError = "Clipboard or input did not contain a Gemini API key.") }
+            transientFlags.update { it.copy(bannerError = "Clipboard or input did not contain an OpenAI API key.") }
             return
         }
 
         viewModelScope.launch {
             transientFlags.update { it.copy(isValidatingKey = true, bannerError = null) }
             try {
-                // Fail-fast live verification against Gemini Voices endpoint before persisting
-                val probeClient = GeminiVoicesClient(
+                val probeClient = OpenAiResponsesClient(
                     httpClient = container.httpClient,
                     apiKeyProvider = { candidate }
                 )
-                probeClient.listVoices(pageSize = 5)
+                probeClient.validateCredentials(container.settingsStore.getTriageModel())
 
                 container.settingsStore.saveApiKey(candidate)
-                container.zenModeController.syncGatekeeperRule()
                 val activeDigest = dao.getActiveDigestItems()
                 container.channelsManager.refreshLiveSummaryNotification(
                     activeDigestItems = activeDigest,
@@ -216,7 +209,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 container.traceLogger.logError(
                     subsystem = "SETTINGS",
                     eventType = "API_KEY_VALIDATION_FAILED",
-                    contextMessage = "Rejected invalid or unreachable Gemini API key",
+                    contextMessage = "OpenAI API key verification failed",
                     throwable = t
                 )
                 transientFlags.update {
@@ -239,13 +232,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val result = container.chatOrchestrator.sendUserMessage(trimmed)
                 transientFlags.update { it.copy(isSendingText = false) }
                 if (result.exitedPrivateMode) {
-                    showEphemeralPrivateNotice("Exited Private Mode · Conversation permanently deleted")
+                    showEphemeralPrivateNotice("Exited Private Mode · On-device conversation deleted")
                 }
             } catch (t: Throwable) {
                 transientFlags.update {
                     it.copy(
                         isSendingText = false,
-                        bannerError = t.message ?: "Failed to reach Gemini API."
+                        bannerError = t.message ?: "Failed to reach OpenAI."
                     )
                 }
             }
@@ -256,7 +249,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             if (container.settingsStore.isPrivateModeActive()) {
                 container.toolExecutor.exitPrivateModeAndPurge()
-                showEphemeralPrivateNotice("Exited Private Mode · Conversation permanently deleted")
+                showEphemeralPrivateNotice("Exited Private Mode · On-device conversation deleted")
             } else {
                 ephemeralNoticeJob?.cancel()
                 transientFlags.update { it.copy(ephemeralPrivateNotice = null) }
@@ -273,7 +266,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun exitPrivateModeAndWipe() {
         viewModelScope.launch {
             container.toolExecutor.exitPrivateModeAndPurge()
-            showEphemeralPrivateNotice("Exited Private Mode · Conversation permanently deleted")
+            showEphemeralPrivateNotice("Exited Private Mode · On-device conversation deleted")
         }
     }
 
@@ -287,19 +280,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleGatekeeper() {
-        val perms = readPermissionsSnapshot()
-        permissionsFlow.value = perms
-        if (!perms.dndPolicyGranted) {
-            transientFlags.update {
-                it.copy(bannerError = "Grant Modes / Do Not Disturb access first so Gatekeeper can silence unvetted alerts.")
-            }
-            return
-        }
-
         viewModelScope.launch {
             val nextEnabled = !container.settingsStore.isGatekeeperEnabled()
             container.settingsStore.setGatekeeperEnabled(nextEnabled)
-            container.zenModeController.syncGatekeeperRule(enabled = nextEnabled)
             val activeDigest = dao.getActiveDigestItems()
             container.channelsManager.refreshLiveSummaryNotification(
                 activeDigestItems = activeDigest,
@@ -307,19 +290,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 degradedError = container.settingsStore.state.value.lastDegradedError
             )
             AgentVoiceWidgetProvider.requestRefresh(app)
-        }
-    }
-
-    fun setSleepStrictCalls(strict: Boolean) {
-        viewModelScope.launch {
-            container.settingsStore.setSleepStrictCalls(strict)
-            container.zenModeController.syncGatekeeperRule(sleepStrictCalls = strict)
-            container.traceLogger.logDecision(
-                subsystem = "ZEN_POLICY",
-                eventType = "SLEEP_CALL_POLICY_CHANGED",
-                reasoningRationale = "User updated sleep phone call filter from Controls sheet.",
-                decisionPayload = "sleepStrictCalls=$strict"
-            )
         }
     }
 
@@ -422,7 +392,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             dao.clearActiveDigest()
             container.channelsManager.refreshLiveSummaryNotification(
-                activeDigestItems = emptyList(),
+                activeDigestItems = dao.getActiveDigestItems(),
                 gatekeeperEnabled = container.settingsStore.isGatekeeperEnabled(),
                 degradedError = container.settingsStore.state.value.lastDegradedError
             )
@@ -553,7 +523,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                     UndoActionType.RESTORE_VOICE -> {
-                        val prevVoice = turn.undoPayload?.takeIf { it.isNotBlank() } ?: return@launch
+                        val savedVoice = turn.undoPayload?.takeIf { it.isNotBlank() } ?: return@launch
+                        val prevVoice = container.voicesClient.validateVoiceExistsOrThrow(savedVoice).id
                         container.settingsStore.setVoiceName(prevVoice)
                         container.toolExecutor.onActiveVoiceSwitched?.invoke(prevVoice)
                         AgentVoiceWidgetProvider.requestRefresh(app)
@@ -563,7 +534,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         if (parts.size == 2) {
                             val recordId = parts[0].toLongOrNull() ?: return@launch
                             val prevTier = runCatching { TriageTier.valueOf(parts[1]) }.getOrNull() ?: return@launch
+                            val record = dao.getNotificationById(recordId) ?: return@launch
                             dao.updateNotificationTier(recordId, prevTier, cleared = false)
+                            when (prevTier) {
+                                TriageTier.URGENT, TriageTier.PASSTHROUGH_ERROR -> {
+                                    container.channelsManager.postUrgentBreakthrough(
+                                        recordId = recordId,
+                                        appName = record.appName,
+                                        title = record.title,
+                                        body = record.body,
+                                        cachedActions = container.actionIntentCache.getByRecordId(recordId),
+                                        sourcePostedAt = record.postedAt,
+                                        isErrorPassthrough = prevTier == TriageTier.PASSTHROUGH_ERROR,
+                                        allowSound = false
+                                    )
+                                }
+                                TriageTier.SUMMARY, TriageTier.SPAM -> {
+                                    container.channelsManager.cancelUrgentNotification(recordId)
+                                }
+                            }
                             val activeDigest = dao.getActiveDigestItems()
                             container.channelsManager.refreshLiveSummaryNotification(
                                 activeDigestItems = activeDigest,
@@ -590,7 +579,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         return PermissionReadinessState(
             listenerEnabled = GatekeeperNotificationListener.isEnabled(app),
-            dndPolicyGranted = container.zenModeController.hasPolicyAccess(),
             accessibilityEnabled = ActiveScreenContextService.isEnabled(app),
             micGranted = granted(Manifest.permission.RECORD_AUDIO),
             notificationsGranted = granted(Manifest.permission.POST_NOTIFICATIONS),

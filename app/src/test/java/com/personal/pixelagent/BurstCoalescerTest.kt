@@ -2,6 +2,7 @@ package com.personal.pixelagent
 
 import com.personal.pixelagent.gatekeeper.BurstCoalescer
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
@@ -58,5 +59,24 @@ class BurstCoalescerTest {
             listOf("thread_one" to 1, "thread_two" to 2),
             delivered
         )
+    }
+
+    @Test
+    fun `an update cancels stale triage already in flight`() = runTest {
+        val started = mutableListOf<String>()
+        val delivered = mutableListOf<String>()
+        val coalescer = BurstCoalescer<String>(scope = backgroundScope, windowMillis = 150L) { _, payload ->
+            started.add(payload)
+            delay(300L)
+            delivered.add(payload)
+        }
+
+        coalescer.submit("conversation", "original")
+        advanceTimeBy(200L)
+        coalescer.submit("conversation", "update")
+        advanceTimeBy(500L)
+
+        assertEquals(listOf("original", "update"), started)
+        assertEquals(listOf("update"), delivered)
     }
 }

@@ -39,16 +39,8 @@ if [[ -z "$ADB_BIN" || ! -x "$ADB_BIN" ]]; then
   exit 1
 fi
 
-# 2. Load GEMINI_API_KEY from .env if present (without printing the key)
-if [[ -f "$PROJECT_ROOT/.env" ]]; then
-  set -a
-  # shellcheck disable=SC1091
-  source "$PROJECT_ROOT/.env"
-  set +a
-fi
-
 echo "==> Building Pixel AI Gatekeeper debug APK..."
-./gradlew assembleDebug
+env -u OPENAI_API_KEY ./gradlew assembleDebug
 
 echo "==> Checking connected Pixel device..."
 TARGET_SERIAL="$("$ADB_BIN" devices | awk 'NR>1 && $2=="device" {print $1; exit}')"
@@ -76,9 +68,8 @@ for perm in "${RUNTIME_PERMS[@]}"; do
   "${ADB[@]}" shell pm grant "$APP_ID" "$perm" || echo "   Warning: could not auto-grant $perm"
 done
 
-echo "==> Enabling Notification Listener, DND Policy & Sensitive Notification Read Access..."
+echo "==> Enabling Notification Listener and Sensitive Notification Read Access..."
 "${ADB[@]}" shell cmd notification allow_listener "$LISTENER_COMPONENT" || true
-"${ADB[@]}" shell cmd notification allow_dnd "$APP_ID" || true
 "${ADB[@]}" shell cmd appops set --user 0 "$APP_ID" RECEIVE_SENSITIVE_NOTIFICATIONS allow 2>/dev/null || true
 
 echo "==> Enabling passive 3rd-party chat thread observer (AccessibilityService)..."
@@ -93,16 +84,30 @@ fi
 "${ADB[@]}" shell settings put secure enabled_accessibility_services "$NEW_A11Y" || true
 "${ADB[@]}" shell settings put secure accessibility_enabled 1 || true
 
-# 3. Zero-paste API key provisioning into Android Keystore EncryptedSharedPreferences
-if [[ -n "${GEMINI_API_KEY:-}" && "${GEMINI_API_KEY}" != "your_gemini_api_key_here" ]]; then
-  echo "==> Provisioning GEMINI_API_KEY into Pixel EncryptedSharedPreferences..."
-  "${ADB[@]}" shell am broadcast \
-    -a "com.personal.pixelagent.PROVISION_API_KEY" \
-    -n "$APP_ID/.data.settings.AdbKeyProvisionReceiver" \
-    --es api_key "$GEMINI_API_KEY" >/dev/null
+# Load the key after the build so it stays out of the Gradle process.
+set +x
+if [[ -f "$PROJECT_ROOT/.env" ]]; then
+  # shellcheck disable=SC1091
+  source "$PROJECT_ROOT/.env"
+fi
+
+if [[ -n "${OPENAI_API_KEY:-}" && "$OPENAI_API_KEY" != "your_openai_api_key_here" ]]; then
+  if [[ ! "$OPENAI_API_KEY" =~ ^sk-[A-Za-z0-9_-]+$ ]]; then
+    echo "Error: OPENAI_API_KEY is not in the expected format." >&2
+    exit 1
+  fi
+  echo "==> Provisioning the OpenAI key into Pixel EncryptedSharedPreferences..."
+  # Use stdin so the key is absent from the host adb command line.
+  if ! printf 'am broadcast -a %s -n %s --es api_key %s\n' \
+      "$APP_ID.PROVISION_API_KEY" "$APP_ID/.data.settings.AdbKeyProvisionReceiver" "$OPENAI_API_KEY" |
+      env -u OPENAI_API_KEY "${ADB[@]}" shell -T 2>&1 | grep -q 'Broadcast completed: result=-1'; then
+    echo "Error: Android did not confirm OpenAI key provisioning." >&2
+    exit 1
+  fi
+  unset OPENAI_API_KEY
   echo "   API key provisioned."
 else
-  echo "==> Note: GEMINI_API_KEY not set in .env or environment; you can paste it in 1 tap inside the app."
+  echo "==> Set OPENAI_API_KEY in .env or paste it in Setup on your device."
 fi
 
 echo "==> Launching Pixel AI Gatekeeper on your Pixel 7 Pro..."

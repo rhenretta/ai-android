@@ -1,9 +1,9 @@
 package com.personal.pixelagent.data.settings
 
+import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.os.Process
 import android.util.Log
 import com.personal.pixelagent.BuildConfig
 import com.personal.pixelagent.PixelAgentApp
@@ -12,12 +12,12 @@ import com.personal.pixelagent.widget.AgentVoiceWidgetProvider
 /**
  * Zero-paste ADB provisioning receiver invoked by scripts/deploy_and_grant_pixel.sh:
  *   adb shell am broadcast -a com.personal.pixelagent.PROVISION_API_KEY -n com.personal.pixelagent/.data.settings.AdbKeyProvisionReceiver --es api_key "..."
- * Restricted to debug builds or shell/system callers so third-party untrusted apps cannot overwrite keys.
+ * Debug-build receiver protected by the platform DUMP permission granted to the ADB shell.
  */
 class AdbKeyProvisionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != ACTION_PROVISION_API_KEY) return
-        if (!BuildConfig.DEBUG && callingUidIsUntrusted()) {
+        if (!BuildConfig.DEBUG) {
             Log.w("PixelAgent/Provision", "Rejected key provision broadcast in non-debug build.")
             return
         }
@@ -30,14 +30,10 @@ class AdbKeyProvisionReceiver : BroadcastReceiver() {
 
         val app = context.applicationContext as PixelAgentApp
         app.container.settingsStore.saveApiKey(apiKey)
-        app.container.zenModeController.syncGatekeeperRule()
+        app.container.zenModeController.removeLegacyGatekeeperRule()
         AgentVoiceWidgetProvider.requestRefresh(context)
-        Log.i("PixelAgent/Provision", "Gemini API key provisioned into Android Keystore successfully.")
-    }
-
-    private fun callingUidIsUntrusted(): Boolean {
-        val uid = Process.myUid()
-        return uid > Process.FIRST_APPLICATION_UID
+        resultCode = Activity.RESULT_OK
+        Log.i("PixelAgent/Provision", "OpenAI API key provisioned into encrypted settings.")
     }
 
     companion object {

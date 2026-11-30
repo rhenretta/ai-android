@@ -4,6 +4,7 @@ import com.personal.pixelagent.agent.TriageContract
 import com.personal.pixelagent.agent.TriageVerdict
 import com.personal.pixelagent.data.local.TriageTier
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -24,7 +25,12 @@ class TriageContractTest {
         assertEquals("tier", orderedKeys[1])
 
         val required = TriageContract.JSON_SCHEMA["required"]!!.jsonArray.map { it.jsonPrimitive.content }
-        assertEquals(listOf("rationale", "tier"), required)
+        assertEquals(orderedKeys, required)
+        assertEquals(false, TriageContract.JSON_SCHEMA["additionalProperties"]!!.jsonPrimitive.boolean)
+        for (field in listOf("urgent_title", "urgent_body", "summary_bullet")) {
+            val types = properties[field]!!.jsonObject["type"]!!.jsonArray.map { it.jsonPrimitive.content }
+            assertEquals(listOf("string", "null"), types)
+        }
     }
 
     @Test

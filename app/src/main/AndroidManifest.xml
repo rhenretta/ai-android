@@ -96,7 +96,7 @@
                 android:resource="@xml/accessibility_service_config" />
         </service>
 
-        <!-- Synchronous Gemini Live Voice Foreground Service -->
+        <!-- OpenAI Realtime voice foreground service -->
         <service
             android:name=".voice.LiveVoiceForegroundService"
             android:exported="false"
@@ -110,7 +110,8 @@
         <!-- Zero-Paste Mac-to-Pixel ADB Keystore Provisioning Receiver -->
         <receiver
             android:name=".data.settings.AdbKeyProvisionReceiver"
-            android:exported="true">
+            android:exported="true"
+            android:permission="android.permission.DUMP">
             <intent-filter>
                 <action android:name="com.personal.pixelagent.PROVISION_API_KEY" />
             </intent-filter>

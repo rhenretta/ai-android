@@ -15,6 +15,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,14 +26,14 @@ import kotlin.math.sqrt
 
 /**
  * Full-duplex audio pipeline tuned for the Pixel 7 Pro:
- * - 16 kHz mono 16-bit PCM capture with hardware AcousticEchoCanceler & NoiseSuppressor
+ * - 24 kHz mono 16-bit PCM capture with hardware AcousticEchoCanceler & NoiseSuppressor
  * - 24 kHz mono 16-bit PCM streaming playback routed to speakerphone (or connected headset/earbuds)
  * - Instant playback buffer flush on user barge-in interruption
  */
 class AudioDuplexController(
     context: Context,
     private val scope: CoroutineScope,
-    private val onMicPcm16kChunk: (ByteArray, Int) -> Unit
+    private val onMicPcm24kChunk: (ByteArray, Int) -> Unit
 ) {
     private val audioManager: AudioManager = context.getSystemService(AudioManager::class.java)
 
@@ -43,7 +44,14 @@ class AudioDuplexController(
 
     private var recordJob: Job? = null
     private var playbackJob: Job? = null
-    private var playbackChannel = Channel<ByteArray>(capacity = Channel.UNLIMITED)
+    private data class PlaybackChunk(val bytes: ByteArray, val generation: Int)
+
+    private var playbackChannel = Channel<PlaybackChunk>(capacity = Channel.UNLIMITED)
+    private val playbackLock = Any()
+    private var playbackGeneration = 0
+    private var receivedFrames = 0L
+    private var playbackItemId: String? = null
+    private var playbackItemStartFrame = 0L
 
     @Volatile
     var isMuted: Boolean = false
@@ -115,13 +123,13 @@ class AudioDuplexController(
         playbackChannel = Channel(capacity = Channel.UNLIMITED)
 
         recordJob = scope.launch(Dispatchers.IO) {
-            val buffer = ByteArray(3200) // 100ms of 16kHz 16-bit mono PCM
+            val buffer = ByteArray(INPUT_SAMPLE_RATE * 2 / 10) // 100ms of 16-bit mono PCM
             while (isActive) {
                 val read = record.read(buffer, 0, buffer.size)
                 if (read > 0) {
                     if (!isMuted) {
                         _rmsLevel.value = computeNormalizedRms(buffer, read)
-                        onMicPcm16kChunk(buffer.copyOf(read), read)
+                        onMicPcm24kChunk(buffer, read)
                     } else {
                         _rmsLevel.value = 0.05f
                     }
@@ -133,32 +141,65 @@ class AudioDuplexController(
             for (chunk in playbackChannel) {
                 if (!isActive) break
                 val currentTrack = audioTrack ?: continue
-                _rmsLevel.value = computeNormalizedRms(chunk, chunk.size)
-                try {
-                    currentTrack.write(chunk, 0, chunk.size)
-                } catch (_: IllegalStateException) {
-                    // Track flushed or stopped
+                _rmsLevel.value = computeNormalizedRms(chunk.bytes, chunk.bytes.size)
+                var offset = 0
+                while (isActive && offset < chunk.bytes.size) {
+                    val written = synchronized(playbackLock) {
+                        if (chunk.generation != playbackGeneration) {
+                            -1
+                        } else {
+                            try {
+                                currentTrack.write(
+                                    chunk.bytes, offset, chunk.bytes.size - offset, AudioTrack.WRITE_NON_BLOCKING
+                                )
+                            } catch (_: IllegalStateException) {
+                                -1
+                            }
+                        }
+                    }
+                    if (written < 0) break
+                    if (written == 0) delay(5)
+                    offset += written
                 }
             }
         }
     }
 
-    fun enqueueSpeakerPcm24k(pcmBytes: ByteArray) {
-        playbackChannel.trySend(pcmBytes)
+    fun enqueueSpeakerPcm24k(itemId: String, pcmBytes: ByteArray) {
+        synchronized(playbackLock) {
+            if (playbackChannel.trySend(PlaybackChunk(pcmBytes, playbackGeneration)).isSuccess) {
+                if (playbackItemId != itemId) {
+                    playbackItemId = itemId
+                    playbackItemStartFrame = receivedFrames
+                }
+                receivedFrames += pcmBytes.size / 2
+            }
+        }
     }
 
-    fun flushPlaybackImmediately() {
-        while (playbackChannel.tryReceive().isSuccess) {
-            // Drain queued model audio on user barge-in
-        }
-        audioTrack?.let { track ->
+    fun flushPlaybackImmediately(interruptedItemId: String? = null): Int? {
+        return synchronized(playbackLock) {
+            playbackGeneration++
+            while (playbackChannel.tryReceive().isSuccess) Unit
+            val track = audioTrack ?: return@synchronized null
+            val playedHead = track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL
+            val playedMilliseconds = if (
+                interruptedItemId != null && playbackItemId == interruptedItemId && playedHead < receivedFrames
+            ) {
+                ((playedHead - playbackItemStartFrame).coerceAtLeast(0) * 1000 / OUTPUT_SAMPLE_RATE).toInt()
+            } else {
+                null
+            }
             try {
                 track.pause()
                 track.flush()
                 track.play()
             } catch (_: IllegalStateException) {
-                // Ignore if already stopped
+                // Track already stopped.
             }
+            receivedFrames = 0
+            playbackItemId = null
+            playedMilliseconds
         }
     }
 
@@ -182,15 +223,20 @@ class AudioDuplexController(
         }
         audioRecord = null
 
-        audioTrack?.let { trk ->
-            runCatching {
-                trk.pause()
-                trk.flush()
-                trk.stop()
-                trk.release()
+        synchronized(playbackLock) {
+            playbackGeneration++
+            audioTrack?.let { trk ->
+                runCatching {
+                    trk.pause()
+                    trk.flush()
+                    trk.stop()
+                    trk.release()
+                }
             }
+            audioTrack = null
+            receivedFrames = 0
+            playbackItemId = null
         }
-        audioTrack = null
 
         runCatching {
             audioManager.clearCommunicationDevice()
@@ -234,7 +280,7 @@ class AudioDuplexController(
     }
 
     companion object {
-        const val INPUT_SAMPLE_RATE = 16_000
+        const val INPUT_SAMPLE_RATE = 24_000
         const val OUTPUT_SAMPLE_RATE = 24_000
     }
 }

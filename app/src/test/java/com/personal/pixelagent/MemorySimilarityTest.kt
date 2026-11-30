@@ -25,7 +25,7 @@ class MemorySimilarityTest {
         assertEquals(1.0, sqrt(normSq), 1e-5)
 
         val bytes = EmbeddingMath.toBytes(normalized)
-        assertEquals(EmbeddingMath.TARGET_DIMENSIONS * 4, bytes.size)
+        assertEquals(1 + EmbeddingMath.TARGET_DIMENSIONS * Float.SIZE_BYTES, bytes.size)
 
         val restored = EmbeddingMath.fromBytes(bytes)
         assertArrayEquals(normalized, restored, 1e-6f)

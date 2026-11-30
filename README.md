@@ -1,35 +1,37 @@
 # Pixel Agent — On-Device AI Notification Gatekeeper & Live Voice Assistant
 
-A standalone Android application (`com.personal.pixelagent`) built for Pixel devices (`minSdk 34`, `targetSdk 35`) in Kotlin and Jetpack Compose Material 3. Pixel Agent acts as a default-silent notification gatekeeper, rationale-first triage engine, and synchronous voice/text personal assistant communicating directly with the Gemini API from the handset (`store = false`, zero intermediate backend).
+A standalone Android application (`com.personal.pixelagent`) built for Pixel devices (`minSdk 34`, `targetSdk 34`) in Kotlin and Jetpack Compose Material 3. Pixel Agent triages notifications and provides a voice and text assistant using the OpenAI API from the handset. Text chat and notification triage use the Responses API with `store: false`.
 
 ---
 
 ## Key Capabilities
 
-### 1. Default-Silent Notification Gatekeeper & Rationale-First Triage
-- **OS-Level Silence with Call Screen Exemption**: Coordinates `NotificationListenerService` (`GatekeeperNotificationListener`) and `AutomaticZenRule` (`ZenModeController`) to hold unvetted app clutter silently while exempting Phone Calls (preserving Pixel Call Screen), Alarms, and Media—with an optional overnight Starred & Repeat-Caller mode.
-- **Active Reasoning & Strict Conjunctive Scope**: Uses **`gemini-3.8-flash`** (`thinking_level = "low"` by default, user-configurable across `low` / `medium` / `high` or `gemini-3.5-flash-lite`) via the Gemini Interactions API (`/v1beta/interactions`). Every structured triage verdict generates `rationale` **before** committing to `tier` (`URGENT`, `SUMMARY`, or `SPAM`) and verifies all conditions of learned rules (exact sender, app/thread, and topic) conjunctively so sender-scoped rules are never misapplied across different contacts.
+### 1. Notification Triage and Summary
+- **Do Not Disturb and sound**. Android controls quiet schedules and exceptions. Pixel Agent allows sound for an urgent alert only when Android allows interruptions and the source channel permits sound. Android can play the source alert before its notification listener runs. Pixel Agent uses Android's ranking information to avoid repeating that sound.
+- **System and informational notifications**. Charging, weather, calls, alarms, ongoing services, and quiet status notifications stay in the Android shade.
+- **Notification updates and summaries**. Updates to the same active Android notification reuse its record and update any existing alert silently. Open **Notification summary** in the app or tap the shade preview to scroll through every held item.
+- **Active Reasoning & Strict Conjunctive Scope**: Uses **`gpt-6.1-terra`** via the Responses API (`/v1/responses`). Controls offers **`gpt-6-luna`** and `low` (default), `medium`, and `high` reasoning effort. Every structured triage verdict generates `rationale` **before** committing to `tier` (`URGENT`, `SUMMARY`, or `SPAM`) and verifies all conditions of learned rules (exact sender, app/thread, and topic) conjunctively so sender-scoped rules are never misapplied across different contacts.
 - **Parallel On-Device Relationship Context**: `CommunicationContextEngine` enriches triage in parallel using Contacts (starred status, relationship labels, notes), SMS/RCS engagement history, recent Call Logs, nearby Calendar events, and observed in-app chat context.
 - **Fail-Fast & Explicit Fail-Open Safety**: Never conceals API/network errors or silently drops human messages—if triage fails or times out, direct messages pass through visibly and surface exact diagnostics in the Epistemic Reasoning Audit log.
 
 ### 2. Automatic Seen-Message Clearing & Active-Thread Suppression
 - **Direct In-App Thread Detection (~250ms)**: `ActiveScreenContextService` and `SeenMessageTracker` detect when you open a conversation directly inside Google Messages (SMS & RCS) or any third-party chat app (requiring an active compose/reply field + matching thread header so viewing an inbox list never prematurely clears unread threads) and automatically dismiss the corresponding status-bar alert and Live Summary item.
 - **Telephony Read-State Sync**: Observes `Telephony.MmsSms` / `Telephony.Sms` via `ContentObserver` so texts marked read from Google Messages for Web or a paired watch also clear automatically.
-- **Zero Redundant Alerts on Open Threads**: Suppresses redundant heads-up alerts when a new reply arrives in a conversation thread you already have open on your unlocked screen.
+- **Open threads**. Pixel Agent suppresses its own alert when the conversation is already open on your unlocked screen.
 
 ### 3. Autonomous Rule & Semantic Memory Lifecycle
-- **Full Agentic CRUD in Voice & Text**: Supports `list_memories`, `remember_preference_or_fact`, `update_memory`, and `delete_memory` across both Text Chat (`TextChatOrchestrator`) and `NON_BLOCKING` Live Voice (`LiveVoiceForegroundService`).
-- **In-Place Rule Editing & Semantic Indexing**: Refines existing rules in place (`update_memory`) instead of creating conflicting duplicate rules, indexing 768-dimensional L2-normalized embeddings via `gemini-embedding-2`.
+- **Full Agentic CRUD in Voice & Text**: Supports `list_memories`, `remember_preference_or_fact`, `update_memory`, and `delete_memory` across both Text Chat (`TextChatOrchestrator`) and Realtime voice (`LiveVoiceForegroundService`).
+- **In-Place Rule Editing & Semantic Indexing**: Refines existing rules in place (`update_memory`) instead of creating conflicting duplicate rules, indexing 768-dimensional L2-normalized embeddings via `text-embedding-3-small`. Existing memories keep their text and are reindexed when semantic search needs them.
 - **Transparent Receipts & 1-Tap Undo**: Every rule creation, edit, deletion, voice switch, or notification reclassification posts an inline receipt card with 1-tap **Undo**, alongside full manual create/edit/delete controls in the **Rules & Memories** sheet.
 
 ### 4. Synchronous Live Voice & Dynamic Voice Persona Catalog
-- **Full-Duplex Audio (`gemini-3.8-live-extended-thinking`)**: Streams 16kHz PCM microphone input and 24kHz PCM audio output over `BidiGenerateContent` WebSockets (`GeminiLiveWebSocketClient` + `AudioDuplexController`) with real-time transcripts and barge-in interruption.
+- **Full-Duplex Audio (`gpt-realtime-2.1`)** streams 24 kHz PCM audio in both directions over the OpenAI Realtime WebSocket, with live transcripts and speech interruption.
 - **Anywhere Access**: Launchable from the 4x1 home-screen **Pixel Agent** widget (`AgentVoiceWidgetProvider`), the persistent Live Summary `Talk` action, or the morphing workspace composer (`VoiceOverlayActivity`).
-- **Self-Configuring Voice Catalog**: Queries Gemini Studio voices (`GeminiVoicesClient`) via `search_available_voices` and hot-swaps active voice sessions on demand with `switch_agent_voice`.
+- **Self-Configuring Voice Catalog**: `search_available_voices` finds built-in OpenAI Realtime voices, and `switch_agent_voice` reconnects an active session with the selected voice. The default voice is `marin`.
 
-### 5. Zero-Trace Private Mode (Voice & Text)
+### 5. Private Mode (Voice & Text)
 - **Natural-Language Entry & Exit**: Ask by voice or text to enter or exit Private Mode (`set_private_mode`), or toggle it from workspace controls, displaying an unmistakable purple Private Mode indicator across the workspace, floating voice overlay, notification, and widget.
-- **Permanent Session Erasure**: Exiting Private Mode permanently deletes every SQLite conversation turn, temporary memory, and non-triage trace from the entry request through the exit request, runs `PRAGMA wal_checkpoint(TRUNCATE)`, and cleanly resets active Live Voice WebSocket context.
+- **Permanent Session Erasure**: Exiting Private Mode permanently deletes every SQLite conversation turn, temporary memory, and non-triage trace from the entry request through the exit request, runs `PRAGMA wal_checkpoint(TRUNCATE)`, and resets the active Realtime session. API requests remain subject to [OpenAI API data controls](https://developers.openai.com/api/docs/guides/your-data).
 
 ---
 
@@ -39,8 +41,8 @@ A standalone Android application (`com.personal.pixelagent`) built for Pixel dev
 app/src/main/java/com/personal/pixelagent/
 ├── PixelAgentApp.kt                 # Dependency container & app lifecycle initialization
 ├── agent/
-│   ├── AgentToolExecutor.kt         # Rationale-first tool schemas & execution (Text + NON_BLOCKING Live Voice)
-│   ├── TextChatOrchestrator.kt      # Multi-turn Interactions API chat & live rule context injection
+│   ├── AgentToolExecutor.kt         # Rationale-first tool schemas & execution (Responses and Realtime)
+│   ├── TextChatOrchestrator.kt      # Multi-turn Responses API chat & live rule context injection
 │   └── TriageContract.kt            # Structured JSON triage schema & conjunctive rule-scope contract
 ├── context/
 │   ├── ActiveScreenContextService.kt# Accessibility observer for seen-message clearing & chat thread context
@@ -53,15 +55,17 @@ app/src/main/java/com/personal/pixelagent/
 ├── gatekeeper/
 │   ├── ActionIntentCache.kt         # PendingIntent & inline RemoteInput quick-reply cache
 │   ├── BurstCoalescer.kt            # Per-thread notification burst coalescing
-│   ├── GatekeeperNotificationListener.kt # Notification interception & structural OS bypass rules
-│   ├── NotificationChannelsManager.kt    # Breakthrough alerts, silent Live Summary rollup & FGS notifications
+│   ├── GatekeeperNotificationListener.kt # Captures eligible notifications by Android key
+│   ├── NotificationInterceptionPolicy.kt # Preserves system and quiet informational notifications
+│   ├── NotificationChannelsManager.kt    # DND-aware alerts and a silent digest preview
 │   ├── NotificationTriageEngine.kt  # End-to-end triage pipeline & explicit fail-open handling
-│   └── ZenModeController.kt         # AutomaticZenRule DND policy with Call Screen exemption
+│   └── ZenModeController.kt         # Removes the former app-owned quiet rule on upgrade
 ├── network/
-│   ├── GeminiEmbeddingClient.kt     # gemini-embedding-2 REST client (768-d)
-│   ├── GeminiInteractionsClient.kt  # Gemini Interactions API client (/v1beta/interactions, store=false)
-│   ├── GeminiLiveWebSocketClient.kt # BidiGenerateContent Live WebSocket client & voice/privacy reconnects
-│   └── GeminiVoicesClient.kt        # Gemini Studio voice catalog lookup & validation
+│   ├── OpenAiApiException.kt       # Provider errors with sanitized display messages
+│   ├── OpenAiEmbeddingClient.kt    # text-embedding-3-small REST client (768 dimensions)
+│   ├── OpenAiResponsesClient.kt    # Text chat, tool calls, and structured triage
+│   ├── OpenAiRealtimeWebSocketClient.kt # Realtime audio and voice/privacy reconnects
+│   └── OpenAiVoiceCatalog.kt       # Built-in Realtime voice lookup and validation
 ├── observability/
 │   └── TraceLogger.kt               # Epistemic reasoning_rationale & stack-trace audit logger
 ├── ui/                              # Compose Material 3 workspace, VoiceOverlayActivity, Rules & Controls sheets
@@ -75,12 +79,12 @@ app/src/main/java/com/personal/pixelagent/
 
 1. **Toolchain**:
    - JDK 17 (`openjdk@17`)
-   - Android SDK (`platforms;android-35`, `build-tools;35.0.0`, `platform-tools`)
-2. **Gemini API Key**:
+   - Android SDK (`platforms;android-34`, `build-tools;34.0.0`, `platform-tools`)
+2. **OpenAI API Key**:
    - Copy `.env.example` to `.env` (git-ignored) for automatic encrypted provisioning during deployment:
      ```bash
      cp .env.example .env
-     # Set GEMINI_API_KEY=... inside .env
+     # Set OPENAI_API_KEY=... inside .env
      ```
    - Or paste your key in 1 tap from the clipboard inside the app's **Setup** / **Controls** screen (stored in Android Keystore `AES256_GCM` `EncryptedSharedPreferences`).
 
@@ -94,7 +98,7 @@ Run the JVM unit test suite:
 ./gradlew testDebugUnitTest
 ```
 
-Build the debug APK, install onto a connected Pixel over USB or Wireless Debugging (`adb`), grant runtime permissions, enable the Notification Listener, DND rule access, and active thread observer, and launch the app in one command:
+The script builds and installs the debug APK on a connected Pixel over USB or Wireless Debugging (`adb`), grants runtime permissions, enables the Notification Listener and active thread observer, and launches the app.
 
 ```bash
 ./scripts/deploy_and_grant_pixel.sh

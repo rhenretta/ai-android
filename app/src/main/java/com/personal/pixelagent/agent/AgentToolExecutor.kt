@@ -15,8 +15,7 @@ import com.personal.pixelagent.data.settings.PrivateSessionBounds
 import com.personal.pixelagent.data.settings.SecureSettingsStore
 import com.personal.pixelagent.gatekeeper.ActionIntentCache
 import com.personal.pixelagent.gatekeeper.NotificationChannelsManager
-import com.personal.pixelagent.gatekeeper.ZenModeController
-import com.personal.pixelagent.network.GeminiVoicesClient
+import com.personal.pixelagent.network.OpenAiVoiceCatalog
 import com.personal.pixelagent.observability.TraceLogger
 import com.personal.pixelagent.widget.AgentVoiceWidgetProvider
 import kotlinx.serialization.json.JsonArray
@@ -31,8 +30,7 @@ import kotlinx.serialization.json.longOrNull
 
 /**
  * Shared Rationale-First Tool Executor used identically by both synchronous Live Voice
- * (`gemini-3.8-live-extended-thinking` with `behavior = "NON_BLOCKING"`) and Text Chat
- * (`gemini-3.8-flash`). Every mutating or evaluative tool places `rationale` first in its schema,
+ * and Responses text chat. Every mutating or evaluative tool places `rationale` first in its schema,
  * logs to `TraceLogger`, and emits transparent inline Action Receipts in the conversation timeline.
  */
 class AgentToolExecutor(
@@ -40,11 +38,10 @@ class AgentToolExecutor(
     private val dao: AgentDao,
     private val settingsStore: SecureSettingsStore,
     private val memoryRepository: MemoryRepository,
-    private val voicesClient: GeminiVoicesClient,
+    private val voicesClient: OpenAiVoiceCatalog,
     private val contextEngine: CommunicationContextEngine,
     private val actionIntentCache: ActionIntentCache,
     private val channelsManager: NotificationChannelsManager,
-    private val zenModeController: ZenModeController,
     private val traceLogger: TraceLogger
 ) {
     /** Optional callback registered by LiveVoiceForegroundService to hot-swap active voice mid-call. */
@@ -63,10 +60,6 @@ class AgentToolExecutor(
         lastExitedPrivateBounds = null
         return captured
     }
-
-    fun buildInteractionsToolsJson(): JsonArray = buildToolArray(forLiveWebSocket = false)
-
-    fun buildLiveNonBlockingDeclarationsJson(): JsonArray = buildToolArray(forLiveWebSocket = true)
 
     suspend fun executeTool(
         name: String,
@@ -129,7 +122,7 @@ class AgentToolExecutor(
                 put("start_turn_id", JsonPrimitive(bounds.startTurnId))
                 put(
                     "message",
-                    JsonPrimitive("Private Mode is now active. Everything from the entry request through the exit request will be permanently deleted when exiting.")
+                    JsonPrimitive("Private Mode is now active. Pixel Agent will delete the local conversation, temporary memories, and session traces when you exit.")
                 )
             }
         } else {
@@ -140,7 +133,7 @@ class AgentToolExecutor(
                 put("purged", JsonPrimitive(purged != null))
                 put(
                     "message",
-                    JsonPrimitive("Private Mode exited. All dialogue, temporary memories, and session traces from the entry request through this exit request are permanently deleted.")
+                    JsonPrimitive("Private Mode exited. On-device dialogue, temporary memories, and session traces from the entry request through this exit request are permanently deleted.")
                 )
             }
         }
@@ -443,8 +436,12 @@ class AgentToolExecutor(
                 appName = existing.appName,
                 title = existing.title,
                 body = existing.body,
-                cachedActions = actionIntentCache.getByRecordId(existing.id)
+                cachedActions = actionIntentCache.getByRecordId(existing.id),
+                allowSound = false,
+                sourcePostedAt = existing.postedAt
             )
+        } else if (previousTier == TriageTier.URGENT || previousTier == TriageTier.PASSTHROUGH_ERROR) {
+            channelsManager.cancelUrgentNotification(existing.id)
         }
 
         val activeDigest = dao.getActiveDigestItems()
@@ -511,18 +508,15 @@ class AgentToolExecutor(
         return buildJsonObject { put("ok", JsonPrimitive(true)) }
     }
 
-    private suspend fun handleSearchVoices(args: JsonObject): JsonObject {
+    private fun handleSearchVoices(args: JsonObject): JsonObject {
         val gender = args.optString("gender")
-        val accent = args.optString("accent")
         val pitch = args.optString("pitch")
         val search = args.optString("search")
 
         val voices = voicesClient.listVoices(
             gender = gender,
-            accent = accent,
             pitch = pitch,
-            searchQuery = search,
-            pageSize = 35
+            searchQuery = search
         )
 
         return buildJsonObject {
@@ -537,11 +531,9 @@ class AgentToolExecutor(
                             buildJsonObject {
                                 put("id", JsonPrimitive(v.id))
                                 put("display_name", JsonPrimitive(v.label))
-                                v.gender?.let { put("gender", JsonPrimitive(it)) }
-                                v.accent?.let { put("accent", JsonPrimitive(it)) }
-                                v.pitch?.let { put("pitch", JsonPrimitive(it)) }
-                                v.persona?.let { put("persona", JsonPrimitive(it)) }
-                                v.description?.let { put("description", JsonPrimitive(it)) }
+                                put("gender", JsonPrimitive(v.gender))
+                                put("pitch", JsonPrimitive(v.pitch))
+                                put("persona", JsonPrimitive(v.persona))
                             }
                         )
                     }
@@ -558,20 +550,16 @@ class AgentToolExecutor(
         val rationale = args.requireString("rationale")
         val requestedVoiceId = args.requireString("voice_id")
 
-        // Strict Configuration Fidelity: validate against Voices Catalog or fail fast (no silent fallback)
         val verifiedVoice = voicesClient.validateVoiceExistsOrThrow(requestedVoiceId)
         val previousVoice = settingsStore.setVoiceName(verifiedVoice.id)
+        val descriptor = "${verifiedVoice.gender} · ${verifiedVoice.persona}"
 
         traceLogger.logDecision(
             subsystem = "VOICE_LIVE",
             eventType = "SWITCH_VOICE",
             reasoningRationale = rationale,
-            decisionPayload = "$previousVoice -> ${verifiedVoice.id} (${verifiedVoice.persona ?: verifiedVoice.gender ?: "verified"})"
+            decisionPayload = "$previousVoice -> ${verifiedVoice.id} ($descriptor)"
         )
-
-        val descriptor = listOfNotNull(verifiedVoice.gender, verifiedVoice.persona)
-            .joinToString(" · ")
-            .ifBlank { verifiedVoice.description.orEmpty() }
 
         dao.insertConversationTurn(
             ConversationTurnEntity(
@@ -580,7 +568,7 @@ class AgentToolExecutor(
                 role = TurnRole.ACTION_RECEIPT,
                 text = "Switched voice to ${verifiedVoice.label}",
                 receiptTitle = "Voice Switched to ${verifiedVoice.label}",
-                receiptSubtitle = descriptor.ifBlank { "Active for Live Voice sessions" },
+                receiptSubtitle = descriptor,
                 undoActionType = UndoActionType.RESTORE_VOICE,
                 undoPayload = previousVoice
             )
@@ -593,7 +581,7 @@ class AgentToolExecutor(
             put("ok", JsonPrimitive(true))
             put("previous_voice", JsonPrimitive(previousVoice))
             put("active_voice", JsonPrimitive(verifiedVoice.id))
-            put("description", JsonPrimitive(verifiedVoice.description ?: descriptor))
+            put("description", JsonPrimitive(descriptor))
         }
     }
 
@@ -658,12 +646,8 @@ class AgentToolExecutor(
         val rationale = args.requireString("rationale")
         val enabled = args["gatekeeper_enabled"]?.jsonPrimitive?.booleanOrNull
             ?: settingsStore.isGatekeeperEnabled()
-        val sleepStrictCalls = args["sleep_starred_calls_only"]?.jsonPrimitive?.booleanOrNull
-            ?: settingsStore.isSleepStrictCalls()
 
         settingsStore.setGatekeeperEnabled(enabled)
-        settingsStore.setSleepStrictCalls(sleepStrictCalls)
-        val synced = zenModeController.syncGatekeeperRule(enabled, sleepStrictCalls)
 
         val activeDigest = dao.getActiveDigestItems()
         channelsManager.refreshLiveSummaryNotification(
@@ -674,10 +658,10 @@ class AgentToolExecutor(
         AgentVoiceWidgetProvider.requestRefresh(appContext)
 
         traceLogger.logDecision(
-            subsystem = "ZEN_POLICY",
+            subsystem = "GATEKEEPER",
             eventType = "CONFIGURE_GATEKEEPER",
             reasoningRationale = rationale,
-            decisionPayload = "enabled=$enabled sleepStrictCalls=$sleepStrictCalls syncedWithOs=$synced"
+            decisionPayload = "enabled=$enabled"
         )
 
         dao.insertConversationTurn(
@@ -687,15 +671,13 @@ class AgentToolExecutor(
                 role = TurnRole.ACTION_RECEIPT,
                 text = "Gatekeeper updated",
                 receiptTitle = if (enabled) "Gatekeeper Active" else "Gatekeeper Paused",
-                receiptSubtitle = if (sleepStrictCalls) "Calls: Starred & Repeat Callers" else "Calls: Exempt (Pixel Call Screen)"
+                receiptSubtitle = "Android controls Do Not Disturb"
             )
         )
 
         return buildJsonObject {
             put("ok", JsonPrimitive(true))
             put("gatekeeper_enabled", JsonPrimitive(enabled))
-            put("sleep_starred_calls_only", JsonPrimitive(sleepStrictCalls))
-            put("zen_policy_synced", JsonPrimitive(synced))
         }
     }
 
@@ -705,21 +687,16 @@ class AgentToolExecutor(
     private fun JsonObject.requireString(key: String): String =
         optString(key) ?: throw IllegalArgumentException("Missing required string parameter '$key'.")
 
-    private fun buildToolArray(forLiveWebSocket: Boolean): JsonArray {
+    fun buildFunctionToolsJson(): JsonArray {
         fun decl(
             name: String,
             description: String,
             properties: JsonObject,
             required: List<String>
         ): JsonObject = buildJsonObject {
-            if (!forLiveWebSocket) {
-                put("type", JsonPrimitive("function"))
-            }
+            put("type", JsonPrimitive("function"))
             put("name", JsonPrimitive(name))
             put("description", JsonPrimitive(description))
-            if (forLiveWebSocket) {
-                put("behavior", JsonPrimitive("NON_BLOCKING"))
-            }
             put(
                 "parameters",
                 buildJsonObject {
@@ -909,12 +886,11 @@ class AgentToolExecutor(
             add(
                 decl(
                     name = "search_available_voices",
-                    description = "Lists and filters available Gemini voices (including gender, accent, pitch, persona, and vocal description) so you can choose a voice matching the user's request before calling switch_agent_voice.",
+                    description = "Lists built-in OpenAI Realtime voices and filters by perceived gender, pitch, or tone. Use it before calling switch_agent_voice.",
                     properties = buildJsonObject {
                         put("gender", buildJsonObject { put("type", JsonPrimitive("string")); put("description", JsonPrimitive("female, male, or neutral")) })
-                        put("accent", buildJsonObject { put("type", JsonPrimitive("string")) })
                         put("pitch", buildJsonObject { put("type", JsonPrimitive("string")); put("description", JsonPrimitive("low, medium, or high")) })
-                        put("search", buildJsonObject { put("type", JsonPrimitive("string")); put("description", JsonPrimitive("Free-text tone/persona search such as warm, breezy, upbeat, gentle, british")) })
+                        put("search", buildJsonObject { put("type", JsonPrimitive("string")); put("description", JsonPrimitive("Voice ID or a tone such as warm, clear, or gentle")) })
                     },
                     required = emptyList()
                 )
@@ -926,7 +902,7 @@ class AgentToolExecutor(
                     description = "Reconfigures the assistant's spoken voice to a verified voice_id from search_available_voices and hot-swaps any active Live Voice session immediately.",
                     properties = buildJsonObject {
                         put("rationale", rationaleProp)
-                        put("voice_id", buildJsonObject { put("type", JsonPrimitive("string")); put("description", JsonPrimitive("Exact voice id returned by search_available_voices (e.g. Aoede, Sulafat, Kore, Zephyr, Puck, Charon).")) })
+                        put("voice_id", buildJsonObject { put("type", JsonPrimitive("string")); put("description", JsonPrimitive("Exact voice ID returned by search_available_voices, such as marin or cedar.")) })
                     },
                     required = listOf("rationale", "voice_id")
                 )
@@ -960,11 +936,10 @@ class AgentToolExecutor(
             add(
                 decl(
                     name = "configure_gatekeeper_mode",
-                    description = "Enables/pauses the Do Not Disturb Gatekeeper or toggles strict sleep call filtering (starred & repeat callers only vs all calls).",
+                    description = "Enables or pauses Pixel Agent notification triage. Android settings control Do Not Disturb schedules and exceptions.",
                     properties = buildJsonObject {
                         put("rationale", rationaleProp)
                         put("gatekeeper_enabled", buildJsonObject { put("type", JsonPrimitive("boolean")) })
-                        put("sleep_starred_calls_only", buildJsonObject { put("type", JsonPrimitive("boolean")) })
                     },
                     required = listOf("rationale")
                 )
@@ -973,7 +948,7 @@ class AgentToolExecutor(
             add(
                 decl(
                     name = "set_private_mode",
-                    description = "Enters or exits Private Mode when the user asks to go into private/incognito/off-the-record mode (enabled = true) or asks to exit/leave/end private mode (enabled = false). Exiting permanently deletes everything from the entry request through the exit request.",
+                    description = "Enters or exits Private Mode when the user asks to go into private/incognito/off-the-record mode (enabled = true) or asks to exit/leave/end private mode (enabled = false). Exiting permanently deletes the local session from the entry request through the exit request.",
                     properties = buildJsonObject {
                         put("rationale", rationaleProp)
                         put(

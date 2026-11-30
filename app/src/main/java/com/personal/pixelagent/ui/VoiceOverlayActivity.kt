@@ -252,9 +252,9 @@ private fun FloatingVoiceSheetContent(
                 // Rolling 2-line live transcript or explicit error
                 val displayTranscript = when {
                     micPermissionDenied -> "Microphone permission was denied. Grant audio access to talk synchronously."
-                    state.phase == VoiceSessionPhase.ERROR -> state.errorMessage ?: "Gemini Live connection failed."
+                    state.phase == VoiceSessionPhase.ERROR -> state.errorMessage ?: "OpenAI Realtime connection failed."
                     state.rollingTranscript.isNotBlank() -> state.rollingTranscript
-                    isPrivateMode -> "Private Mode · Everything from entry until exit will be permanently deleted."
+                    isPrivateMode -> "Private Mode · The local session will be deleted when you exit."
                     else -> "Speak naturally—barge in anytime, or ask to go into private mode."
                 }
 

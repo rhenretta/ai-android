@@ -18,15 +18,15 @@ import com.personal.pixelagent.data.local.TriageTier
 import com.personal.pixelagent.data.local.TurnModality
 import com.personal.pixelagent.data.local.TurnRole
 import com.personal.pixelagent.data.local.UndoActionType
+import com.personal.pixelagent.data.memory.EmbeddingMath
 import com.personal.pixelagent.data.memory.MemoryRepository
 import com.personal.pixelagent.data.settings.PrivateSessionBounds
 import com.personal.pixelagent.data.settings.SecureSettingsStore
 import com.personal.pixelagent.gatekeeper.ActionIntentCache
 import com.personal.pixelagent.gatekeeper.NotificationChannelsManager
-import com.personal.pixelagent.gatekeeper.ZenModeController
 import com.personal.pixelagent.network.EmbeddingProvider
-import com.personal.pixelagent.network.GeminiInteractionsClient
-import com.personal.pixelagent.network.GeminiVoicesClient
+import com.personal.pixelagent.network.OpenAiResponsesClient
+import com.personal.pixelagent.network.OpenAiVoiceCatalog
 import com.personal.pixelagent.observability.TraceLogger
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -71,16 +71,12 @@ class PrivateModeTest {
         val traceLogger = TraceLogger(fakeDao)
         val fakeEmbedder = EmbeddingProvider { FloatArray(8) { 0.25f } }
         val memoryRepo = MemoryRepository(fakeDao, fakeEmbedder, traceLogger)
-        val interactionsClient = GeminiInteractionsClient(
+        val interactionsClient = OpenAiResponsesClient(
             httpClient = httpClient,
             apiKeyProvider = { settingsStore.getApiKeyOrThrow() },
             baseUrl = server.url("/")
         )
-        val voicesClient = GeminiVoicesClient(
-            httpClient = httpClient,
-            apiKeyProvider = { settingsStore.getApiKeyOrThrow() },
-            baseUrl = server.url("/")
-        )
+        val voicesClient = OpenAiVoiceCatalog()
 
         toolExecutor = AgentToolExecutor(
             appContext = stubContext,
@@ -91,7 +87,6 @@ class PrivateModeTest {
             contextEngine = CommunicationContextEngine(stubContext, fakeDao),
             actionIntentCache = ActionIntentCache(fakeDao),
             channelsManager = NotificationChannelsManager(stubContext),
-            zenModeController = ZenModeController(stubContext, settingsStore),
             traceLogger = traceLogger
         )
 
@@ -111,13 +106,93 @@ class PrivateModeTest {
     }
 
     @Test
-    fun `set_private_mode places rationale first in schema and marks NON_BLOCKING for Live WebSocket`() {
-        val textTool = toolExecutor.buildInteractionsToolsJson()
+    fun `notification updates reuse the active record and retire older copies`() = runTest {
+        val original = NotificationRecordEntity(
+            sbnKey = "source-notification",
+            packageName = "com.example",
+            appName = "Example",
+            sender = "Sender",
+            title = "Title",
+            body = "Original",
+            reasoningRationale = "Routine message",
+            tier = TriageTier.SUMMARY,
+            postedAt = 100L
+        )
+        val olderDuplicate = fakeDao.insertNotificationRecord(original)
+        val active = fakeDao.insertNotificationRecord(original.copy(postedAt = 200L))
+
+        val saved = checkNotNull(fakeDao.saveNotificationUpdate(
+            original.copy(body = "Updated", tier = TriageTier.URGENT, postedAt = 300L)
+        ))
+        assertEquals(active, saved.recordId)
+        assertEquals(listOf(olderDuplicate), saved.superseded.map { it.id })
+        assertTrue(fakeDao.getNotificationById(olderDuplicate)!!.clearedFromDigest)
+        assertEquals("Updated", fakeDao.getNotificationById(active)?.body)
+        assertEquals(null, fakeDao.saveNotificationUpdate(original))
+
+        assertEquals(0, fakeDao.markNotificationVersionSeen(active, 200L))
+        assertEquals(1, fakeDao.markNotificationVersionSeen(active, 300L))
+        val fresh = checkNotNull(fakeDao.saveNotificationUpdate(original.copy(postedAt = 400L)))
+        assertTrue(fresh.recordId != active)
+        assertEquals(null, fresh.previous)
+    }
+
+    @Test
+    fun `semantic lookup reindexes legacy memory once and preserves the stored record`() = runTest {
+        val legacyBlob = ByteArray(EmbeddingMath.TARGET_DIMENSIONS * Float.SIZE_BYTES)
+        val match = "Expected delivery tomorrow"
+        val lookup = "delivery"
+        val legacyId = fakeDao.insertMemory(
+            MemoryEntity(
+                category = MemoryCategory.ACTIVE_EXPECTATION,
+                content = match,
+                sourceSummary = "Learned from chat",
+                embeddingBlob = legacyBlob,
+                updatedAt = 5L
+            )
+        )
+        repeat(MemoryRepository.DIRECT_IN_CONTEXT_THRESHOLD) { index ->
+            fakeDao.insertMemory(
+                MemoryEntity(
+                    category = MemoryCategory.PREFERENCE,
+                    content = "Other preference $index",
+                    sourceSummary = "Learned from chat",
+                    embeddingBlob = legacyBlob
+                )
+            )
+        }
+        val requests = mutableListOf<String>()
+        val repo = MemoryRepository(
+            fakeDao,
+            EmbeddingProvider { text ->
+                requests.add(text)
+                FloatArray(EmbeddingMath.TARGET_DIMENSIONS).also {
+                    it[if (text == match || text == lookup) 0 else 1] = 1f
+                }
+            },
+            TraceLogger(fakeDao)
+        )
+
+        assertEquals(legacyId, repo.retrieveContext(lookup, topK = 1).relevantMemories.single().id)
+        val reindexed = checkNotNull(fakeDao.getMemoryById(legacyId))
+        assertEquals(5L, reindexed.updatedAt)
+        assertEquals(match, reindexed.content)
+        assertTrue(EmbeddingMath.hasCurrentFormat(reindexed.embeddingBlob))
+
+        requests.clear()
+        assertEquals(legacyId, repo.retrieveContext(lookup, topK = 1).relevantMemories.single().id)
+        assertEquals(listOf(lookup), requests)
+    }
+
+    @Test
+    fun `set_private_mode places rationale first in the function tool schema`() {
+        val textTool = toolExecutor.buildFunctionToolsJson()
             .map { it.jsonObject }
             .firstOrNull { it["name"]?.jsonPrimitive?.content == "set_private_mode" }
-        assertNotNull("Expected set_private_mode in Interactions tools", textTool)
+        assertNotNull("Expected set_private_mode in function tools", textTool)
+        assertEquals("function", textTool!!["type"]?.jsonPrimitive?.content)
 
-        val propKeys = textTool!!["parameters"]!!.jsonObject["properties"]!!.jsonObject.keys.toList()
+        val propKeys = textTool["parameters"]!!.jsonObject["properties"]!!.jsonObject.keys.toList()
         assertEquals("rationale", propKeys.first())
         assertTrue(propKeys.contains("enabled"))
 
@@ -125,11 +200,6 @@ class PrivateModeTest {
             .map { it.jsonPrimitive.content }
         assertEquals(listOf("rationale", "enabled"), requiredKeys)
 
-        val liveTool = toolExecutor.buildLiveNonBlockingDeclarationsJson()
-            .map { it.jsonObject }
-            .firstOrNull { it["name"]?.jsonPrimitive?.content == "set_private_mode" }
-        assertNotNull("Expected set_private_mode in Live Voice tools", liveTool)
-        assertEquals("NON_BLOCKING", liveTool!!["behavior"]?.jsonPrimitive?.content)
     }
 
     @Test
@@ -177,16 +247,14 @@ class PrivateModeTest {
                 """
                 {
                   "id": "pm_enter_1",
-                  "status": "requires_action",
-                  "steps": [
+                  "status": "completed",
+                  "output": [
                     {
                       "type": "function_call",
-                      "id": "fc_pm_on",
+                      "id": "fc_fc_pm_on",
+                      "call_id": "fc_pm_on",
                       "name": "set_private_mode",
-                      "arguments": {
-                        "rationale": "User requested entering private mode.",
-                        "enabled": true
-                      }
+                      "arguments": "{\"rationale\":\"User requested entering private mode.\",\"enabled\":true}"
                     }
                   ]
                 }
@@ -199,10 +267,11 @@ class PrivateModeTest {
                 {
                   "id": "pm_enter_2",
                   "status": "completed",
-                  "steps": [
+                  "output": [
                     {
-                      "type": "model_output",
-                      "content": [{"type": "text", "text": "Private Mode is active. Everything from your entry request until you exit will be permanently deleted."}]
+                      "type": "message",
+                      "role": "assistant",
+                      "content": [{"type": "output_text", "text": "Private Mode is active. Everything from your entry request until you exit will be permanently deleted."}]
                     }
                   ]
                 }
@@ -221,17 +290,14 @@ class PrivateModeTest {
                 """
                 {
                   "id": "pm_mid_1",
-                  "status": "requires_action",
-                  "steps": [
+                  "status": "completed",
+                  "output": [
                     {
                       "type": "function_call",
-                      "id": "fc_temp_mem",
+                      "id": "fc_fc_temp_mem",
+                      "call_id": "fc_temp_mem",
                       "name": "remember_preference_or_fact",
-                      "arguments": {
-                        "rationale": "User asked to note something temporarily inside private session.",
-                        "category": "ACTIVE_EXPECTATION",
-                        "memory_statement": "Confidential note during private session"
-                      }
+                      "arguments": "{\"rationale\":\"User asked to note something temporarily inside private session.\",\"category\":\"ACTIVE_EXPECTATION\",\"memory_statement\":\"Confidential note during private session\"}"
                     }
                   ]
                 }
@@ -244,10 +310,11 @@ class PrivateModeTest {
                 {
                   "id": "pm_mid_2",
                   "status": "completed",
-                  "steps": [
+                  "output": [
                     {
-                      "type": "model_output",
-                      "content": [{"type": "text", "text": "Noted temporarily for this private session."}]
+                      "type": "message",
+                      "role": "assistant",
+                      "content": [{"type": "output_text", "text": "Noted temporarily for this private session."}]
                     }
                   ]
                 }
@@ -275,16 +342,14 @@ class PrivateModeTest {
                 """
                 {
                   "id": "pm_exit_1",
-                  "status": "requires_action",
-                  "steps": [
+                  "status": "completed",
+                  "output": [
                     {
                       "type": "function_call",
-                      "id": "fc_pm_off",
+                      "id": "fc_fc_pm_off",
+                      "call_id": "fc_pm_off",
                       "name": "set_private_mode",
-                      "arguments": {
-                        "rationale": "User requested exiting private mode and erasing private history.",
-                        "enabled": false
-                      }
+                      "arguments": "{\"rationale\":\"User requested exiting private mode and erasing private history.\",\"enabled\":false}"
                     }
                   ]
                 }
@@ -297,10 +362,11 @@ class PrivateModeTest {
                 {
                   "id": "pm_exit_2",
                   "status": "completed",
-                  "steps": [
+                  "output": [
                     {
-                      "type": "model_output",
-                      "content": [{"type": "text", "text": "Private Mode exited and conversation deleted."}]
+                      "type": "message",
+                      "role": "assistant",
+                      "content": [{"type": "output_text", "text": "Private Mode exited and conversation deleted."}]
                     }
                   ]
                 }
@@ -415,10 +481,10 @@ class PrivateModeTest {
 
     @Test
     fun `rule management tools support list create update and delete with rationale-first schemas and undo receipts`() = runTest {
-        val liveDecls = toolExecutor.buildLiveNonBlockingDeclarationsJson()
+        val liveDecls = toolExecutor.buildFunctionToolsJson()
         for (mutatingToolName in listOf("remember_preference_or_fact", "update_memory", "delete_memory")) {
             val decl = liveDecls.map { it.jsonObject }.first { it["name"]?.jsonPrimitive?.content == mutatingToolName }
-            assertEquals("NON_BLOCKING", decl["behavior"]?.jsonPrimitive?.content)
+            assertEquals("function", decl["type"]?.jsonPrimitive?.content)
             val params = decl["parameters"]!!.jsonObject
             val propKeys = params["properties"]!!.jsonObject.keys.toList()
             val reqKeys = params["required"]!!.jsonArray.map { it.jsonPrimitive.content }
@@ -427,7 +493,7 @@ class PrivateModeTest {
         }
 
         val listDecl = liveDecls.map { it.jsonObject }.first { it["name"]?.jsonPrimitive?.content == "list_memories" }
-        assertEquals("NON_BLOCKING", listDecl["behavior"]?.jsonPrimitive?.content)
+        assertEquals("function", listDecl["type"]?.jsonPrimitive?.content)
 
         // 1. Create a scoped rule
         val createRes = toolExecutor.executeTool(
@@ -524,18 +590,14 @@ class PrivateModeTest {
                 """
                 {
                   "id": "inter_edit_1",
-                  "status": "requires_action",
-                  "steps": [
+                  "status": "completed",
+                  "output": [
                     {
                       "type": "function_call",
-                      "id": "call_upd_1",
+                      "id": "fc_call_upd_1",
+                      "call_id": "call_upd_1",
                       "name": "update_memory",
-                      "arguments": {
-                        "rationale": "Editing existing rule #$ruleId in place rather than creating a second rule.",
-                        "memory_id": $ruleId,
-                        "category": "STANDING_DIRECTIVE",
-                        "updated_memory_statement": "Hold automated calendar digests from Workspace Calendar only in summary."
-                      }
+                      "arguments": "{\"rationale\":\"Editing existing rule #$ruleId in place rather than creating a second rule.\",\"memory_id\":$ruleId,\"category\":\"STANDING_DIRECTIVE\",\"updated_memory_statement\":\"Hold automated calendar digests from Workspace Calendar only in summary.\"}"
                     }
                   ]
                 }
@@ -548,10 +610,11 @@ class PrivateModeTest {
                 {
                   "id": "inter_edit_2",
                   "status": "completed",
-                  "steps": [
+                  "output": [
                     {
-                      "type": "model_output",
-                      "content": [{"type": "text", "text": "Updated rule #$ruleId so it only applies to Workspace Calendar."}]
+                      "type": "message",
+                      "role": "assistant",
+                      "content": [{"type": "output_text", "text": "Updated rule #$ruleId so it only applies to Workspace Calendar."}]
                     }
                   ]
                 }
@@ -563,7 +626,7 @@ class PrivateModeTest {
         assertTrue(editTurn.replyText.contains("#$ruleId"))
 
         val firstReqJson = kotlinx.serialization.json.Json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
-        val sysInstr = firstReqJson["system_instruction"]!!.jsonPrimitive.content
+        val sysInstr = firstReqJson["instructions"]!!.jsonPrimitive.content
         assertTrue(sysInstr.contains("[memory_id=$ruleId | category=STANDING_DIRECTIVE]"))
         server.takeRequest() // consume tool-followup request
 
@@ -579,16 +642,14 @@ class PrivateModeTest {
                 """
                 {
                   "id": "inter_del_1",
-                  "status": "requires_action",
-                  "steps": [
+                  "status": "completed",
+                  "output": [
                     {
                       "type": "function_call",
-                      "id": "call_del_1",
+                      "id": "fc_call_del_1",
+                      "call_id": "call_del_1",
                       "name": "delete_memory",
-                      "arguments": {
-                        "rationale": "User asked to delete rule #$ruleId.",
-                        "memory_id": $ruleId
-                      }
+                      "arguments": "{\"rationale\":\"User asked to delete rule #$ruleId.\",\"memory_id\":$ruleId}"
                     }
                   ]
                 }
@@ -601,10 +662,11 @@ class PrivateModeTest {
                 {
                   "id": "inter_del_2",
                   "status": "completed",
-                  "steps": [
+                  "output": [
                     {
-                      "type": "model_output",
-                      "content": [{"type": "text", "text": "Deleted rule #$ruleId."}]
+                      "type": "message",
+                      "role": "assistant",
+                      "content": [{"type": "output_text", "text": "Deleted rule #$ruleId."}]
                     }
                   ]
                 }
@@ -718,6 +780,19 @@ class PrivateModeTest {
             if (idx >= 0) memories[idx] = memories[idx].copy(active = false, updatedAt = now)
         }
 
+        override suspend fun reindexMemory(
+            memoryId: Long,
+            content: String,
+            oldEmbeddingBlob: ByteArray?,
+            embeddingBlob: ByteArray
+        ) {
+            val index = memories.indexOfFirst {
+                it.id == memoryId && it.content == content && it.active &&
+                    it.embeddingBlob.contentEquals(oldEmbeddingBlob)
+            }
+            if (index >= 0) memories[index] = memories[index].copy(embeddingBlob = embeddingBlob)
+        }
+
         override suspend fun reactivateMemory(memoryId: Long, now: Long) {
             val idx = memories.indexOfFirst { it.id == memoryId }
             if (idx >= 0) memories[idx] = memories[idx].copy(active = true, updatedAt = now)
@@ -725,12 +800,20 @@ class PrivateModeTest {
 
         override suspend fun insertNotificationRecord(record: NotificationRecordEntity): Long {
             val id = if (record.id == 0L) nextNotifId++ else record.id
+            notifications.removeAll { it.id == id }
             notifications.add(record.copy(id = id))
             return id
         }
 
         override suspend fun getNotificationById(id: Long): NotificationRecordEntity? =
             notifications.firstOrNull { it.id == id }
+
+        override suspend fun getLatestNotificationForKey(key: String): NotificationRecordEntity? =
+            notifications.filter { it.sbnKey == key }
+                .maxWithOrNull(compareBy<NotificationRecordEntity> { it.postedAt }.thenBy { it.id })
+
+        override suspend fun getOutstandingNotificationVersions(key: String): List<NotificationRecordEntity> =
+            notifications.filter { it.sbnKey == key && !it.clearedFromDigest }
 
         override fun observeActiveDigestItems(): Flow<List<NotificationRecordEntity>> =
             MutableStateFlow(emptyList())
@@ -757,6 +840,15 @@ class PrivateModeTest {
                     notifications[i] = notifications[i].copy(clearedFromDigest = true)
                 }
             }
+        }
+
+        override suspend fun markNotificationVersionSeen(id: Long, postedAt: Long): Int {
+            val index = notifications.indexOfFirst {
+                it.id == id && it.postedAt == postedAt && !it.clearedFromDigest
+            }
+            if (index < 0) return 0
+            notifications[index] = notifications[index].copy(clearedFromDigest = true)
+            return 1
         }
 
         override suspend fun updateNotificationTier(id: Long, newTier: TriageTier, cleared: Boolean) = Unit

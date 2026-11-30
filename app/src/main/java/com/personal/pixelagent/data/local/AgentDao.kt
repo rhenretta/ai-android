@@ -5,6 +5,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.RawQuery
+import androidx.room.Transaction
 import androidx.room.TypeConverter
 import androidx.sqlite.db.SupportSQLiteQuery
 import kotlinx.coroutines.flow.Flow
@@ -40,6 +41,12 @@ class RoomTypeConverters {
     @TypeConverter
     fun toUndoActionType(value: String): UndoActionType = UndoActionType.valueOf(value)
 }
+
+data class SavedNotificationUpdate(
+    val recordId: Long,
+    val previous: NotificationRecordEntity?,
+    val superseded: List<NotificationRecordEntity>
+)
 
 @Dao
 interface AgentDao {
@@ -78,6 +85,21 @@ interface AgentDao {
         now: Long = System.currentTimeMillis()
     )
 
+    @Query(
+        """
+        UPDATE memories
+        SET embeddingBlob = :embeddingBlob
+        WHERE id = :memoryId AND content = :content AND active = 1
+          AND embeddingBlob IS :oldEmbeddingBlob
+        """
+    )
+    suspend fun reindexMemory(
+        memoryId: Long,
+        content: String,
+        oldEmbeddingBlob: ByteArray?,
+        embeddingBlob: ByteArray
+    )
+
     @Query("UPDATE memories SET active = 0, updatedAt = :now WHERE id = :memoryId")
     suspend fun deactivateMemory(memoryId: Long, now: Long = System.currentTimeMillis())
 
@@ -91,11 +113,37 @@ interface AgentDao {
     @Query("SELECT * FROM notification_records WHERE id = :id LIMIT 1")
     suspend fun getNotificationById(id: Long): NotificationRecordEntity?
 
+    @Query("SELECT * FROM notification_records WHERE sbnKey = :key ORDER BY postedAt DESC, id DESC LIMIT 1")
+    suspend fun getLatestNotificationForKey(key: String): NotificationRecordEntity?
+
+    @Query("SELECT * FROM notification_records WHERE sbnKey = :key AND clearedFromDigest = 0")
+    suspend fun getOutstandingNotificationVersions(key: String): List<NotificationRecordEntity>
+
+    @Transaction
+    suspend fun saveNotificationUpdate(record: NotificationRecordEntity): SavedNotificationUpdate? {
+        val latest = getLatestNotificationForKey(record.sbnKey)
+        if (latest != null && latest.postedAt > record.postedAt) return null
+
+        val previous = latest?.takeUnless { it.clearedFromDigest }
+        val superseded = getOutstandingNotificationVersions(record.sbnKey).filter { it.id != previous?.id }
+        val id = insertNotificationRecord(record.copy(id = previous?.id ?: 0))
+        if (superseded.isNotEmpty()) markNotificationsSeen(superseded.map { it.id })
+        return SavedNotificationUpdate(id, previous, superseded)
+    }
+
+    @Transaction
+    suspend fun retireNotificationVersions(key: String, throughPostedAt: Long): List<NotificationRecordEntity> {
+        val outstanding = getOutstandingNotificationVersions(key).filter { it.postedAt <= throughPostedAt }
+        if (outstanding.isNotEmpty()) markNotificationsSeen(outstanding.map { it.id })
+        return outstanding
+    }
+
     @Query(
         """
         SELECT * FROM notification_records
         WHERE tier = 'SUMMARY' AND clearedFromDigest = 0
-        ORDER BY postedAt DESC
+          AND id = ($LATEST_NOTIFICATION_ID)
+        ORDER BY postedAt DESC, id DESC
         """
     )
     fun observeActiveDigestItems(): Flow<List<NotificationRecordEntity>>
@@ -104,7 +152,8 @@ interface AgentDao {
         """
         SELECT * FROM notification_records
         WHERE tier = 'SUMMARY' AND clearedFromDigest = 0
-        ORDER BY postedAt DESC
+          AND id = ($LATEST_NOTIFICATION_ID)
+        ORDER BY postedAt DESC, id DESC
         """
     )
     suspend fun getActiveDigestItems(): List<NotificationRecordEntity>
@@ -155,6 +204,9 @@ interface AgentDao {
 
     @Query("UPDATE notification_records SET clearedFromDigest = 1 WHERE id IN (:ids)")
     suspend fun markNotificationsSeen(ids: List<Long>)
+
+    @Query("UPDATE notification_records SET clearedFromDigest = 1 WHERE id = :id AND postedAt = :postedAt AND clearedFromDigest = 0")
+    suspend fun markNotificationVersionSeen(id: Long, postedAt: Long): Int
 
     @Query("UPDATE notification_records SET tier = :newTier, clearedFromDigest = :cleared WHERE id = :id")
     suspend fun updateNotificationTier(id: Long, newTier: TriageTier, cleared: Boolean = false)
@@ -267,3 +319,8 @@ interface AgentDao {
     @RawQuery
     suspend fun executePragma(query: SupportSQLiteQuery): Int
 }
+
+private const val LATEST_NOTIFICATION_ID =
+    "SELECT newer.id FROM notification_records newer " +
+        "WHERE newer.sbnKey = notification_records.sbnKey " +
+        "ORDER BY newer.postedAt DESC, newer.id DESC LIMIT 1"
