@@ -31,6 +31,8 @@ class TriageContractTest {
             val types = properties[field]!!.jsonObject["type"]!!.jsonArray.map { it.jsonPrimitive.content }
             assertEquals(listOf("string", "null"), types)
         }
+        val ruleIdTypes = properties["matched_hold_rule_id"]!!.jsonObject["type"]!!.jsonArray
+        assertEquals(listOf("integer", "null"), ruleIdTypes.map { it.jsonPrimitive.content })
     }
 
     @Test
@@ -52,8 +54,16 @@ class TriageContractTest {
     }
 
     @Test
-    fun `buildTriagePrompt includes memories, relationship dossier, and thread lines`() {
-        val prompt = TriageContract.buildTriagePrompt(
+    fun `summary verdict carries id of an explicit hold rule`() {
+        val raw = """{"rationale":"The sender and topic match rule 42.","tier":"SUMMARY","matched_hold_rule_id":42}"""
+
+        val verdict = json.decodeFromString(TriageVerdict.serializer(), raw)
+
+        assertEquals(42L, verdict.matchedHoldRuleId)
+    }
+
+    private fun promptFor(isGroupConversation: Boolean? = null): String =
+        TriageContract.buildTriagePrompt(
             localTimeFormatted = "Tuesday, Nov 10, 2026 10:15 PM PST",
             appName = "Messages",
             packageName = "com.example.messaging",
@@ -63,12 +73,24 @@ class TriageContractTest {
             body = "Checking status update",
             messagingThreadLines = listOf("Me/User: Sent earlier", "Contact A: Checking status update"),
             communicationDossierText = "### On-Device Relationship & Engagement Context\n- Saved Contact: Contact A | Starred: true",
-            memoryContextText = "Standing Directives (always honor):\n- [id=1] Alert immediately for starred contacts."
+            memoryContextText = "Standing Directives (always honor):\n- [id=1] Alert immediately for starred contacts.",
+            isGroupConversation = isGroupConversation
         )
+
+    @Test
+    fun `buildTriagePrompt includes memories, relationship dossier, and thread lines`() {
+        val prompt = promptFor()
 
         assertTrue(prompt.contains("Standing Directives"))
         assertTrue(prompt.contains("Starred: true"))
         assertTrue(prompt.contains("Me/User: Sent earlier"))
         assertTrue(prompt.contains("Contact A: Checking status update"))
+    }
+
+    @Test
+    fun `prompt distinguishes one-to-one and group messages from missing metadata`() {
+        assertTrue(promptFor(false).contains("Android conversation type: one-to-one"))
+        assertTrue(promptFor(true).contains("Android conversation type: group"))
+        assertTrue(promptFor().contains("Android conversation type: unspecified"))
     }
 }

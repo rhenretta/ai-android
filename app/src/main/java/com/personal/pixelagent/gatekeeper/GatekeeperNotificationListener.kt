@@ -1,6 +1,7 @@
 package com.personal.pixelagent.gatekeeper
 
 import android.app.Notification
+import android.app.Notification.MessagingStyle
 import android.app.Person
 import android.content.ComponentName
 import android.content.Context
@@ -10,6 +11,7 @@ import android.os.Parcelable
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import androidx.core.os.BundleCompat
 import com.personal.pixelagent.PixelAgentApp
 import com.personal.pixelagent.context.CommunicationContextEngine
 import com.personal.pixelagent.data.local.TriageTier
@@ -65,21 +67,49 @@ class GatekeeperNotificationListener : NotificationListenerService() {
         val notification = sbn.notification
         val extras = notification.extras ?: Bundle.EMPTY
 
-        val title = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()
-            ?: extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
-            ?: ""
+        val conversationTitle = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()
+        val sourceTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
         val text = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()
             ?: extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()
             ?: ""
 
-        val threadLines = extractMessagingStyleLines(extras)
-        if (title.isBlank() && text.isBlank() && threadLines.isEmpty()) {
+        val messages = readMessages(extras, Notification.EXTRA_MESSAGES)
+        val historic = readMessages(extras, Notification.EXTRA_HISTORIC_MESSAGES)
+        val threadLines = (historic + messages).takeLast(10).mapNotNull { message ->
+            val messageText = message.text?.toString()?.trim().orEmpty()
+            if (messageText.isBlank()) null else "${message.senderPerson?.name ?: "Me/User"}: $messageText"
+        }
+        if (conversationTitle.isNullOrBlank() && sourceTitle.isBlank() && text.isBlank() && threadLines.isEmpty()) {
             leaveInShade(app, sbn)
             return
         }
 
-        val sender = extractSenderLabel(extras, title)
-        val appName = resolveAppName(sbn.packageName)
+        val isMessagingStyle = messages.isNotEmpty() ||
+            extras.getString(Notification.EXTRA_TEMPLATE) == MessagingStyle::class.java.name
+        val appInfo = runCatching { packageManager.getApplicationInfo(sbn.packageName, 0) }.getOrNull()
+        val appName = appInfo?.let { runCatching { packageManager.getApplicationLabel(it).toString() }.getOrNull() }
+            ?: sbn.packageName
+        val isGroupConversation = if (isMessagingStyle) {
+            messagingGroupStatus(
+                reportedGroup = extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION)
+                    .takeIf { extras.containsKey(Notification.EXTRA_IS_GROUP_CONVERSATION) },
+                targetSdk = appInfo?.targetSdkVersion,
+                hasConversationTitle = conversationTitle != null
+            )
+        } else null
+        val groupShortcut = ranking?.conversationShortcutInfo?.takeIf { isGroupConversation == true }
+        val title = conversationTitle?.takeIf { it.isNotBlank() }
+            ?: (groupShortcut?.longLabel ?: groupShortcut?.shortLabel)?.toString()
+            ?: sourceTitle
+        val localUser = BundleCompat.getParcelable(extras, Notification.EXTRA_MESSAGING_PERSON, Person::class.java)
+        val latestSender = messages.asReversed().firstNotNullOfOrNull { message ->
+            message.senderPerson?.takeUnless { it == localUser }?.name?.toString()?.takeIf { it.isNotBlank() }
+        }
+        val sender = when {
+            isGroupConversation == true -> title
+            isMessagingStyle -> latestSender ?: title
+            else -> extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.takeIf { it.isNotBlank() } ?: title
+        }
         val shortcutId = notification.shortcutId
         val senderKey = CommunicationContextEngine.buildSenderKey(
             sbn.packageName,
@@ -107,6 +137,7 @@ class GatekeeperNotificationListener : NotificationListenerService() {
             appName = appName,
             category = notification.category,
             isConversationShortcut = !shortcutId.isNullOrBlank(),
+            isGroupConversation = isGroupConversation,
             sender = sender,
             title = title.ifBlank { appName },
             body = text.ifBlank { threadLines.lastOrNull().orEmpty() },
@@ -168,63 +199,9 @@ class GatekeeperNotificationListener : NotificationListenerService() {
         }
     }
 
-    private fun extractSenderLabel(extras: Bundle, fallbackTitle: String): String {
-        val person: Person? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            extras.getParcelable(Notification.EXTRA_MESSAGING_PERSON, Person::class.java)
-        } else {
-            @Suppress("DEPRECATION")
-            extras.getParcelable(Notification.EXTRA_MESSAGING_PERSON)
-        }
-        return person?.name?.toString()?.takeIf { it.isNotBlank() }
-            ?: extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.takeIf { it.isNotBlank() }
-            ?: fallbackTitle
-    }
-
-    private fun extractMessagingStyleLines(extras: Bundle): List<String> {
-        val result = ArrayList<String>()
-        val historic = getParcelableArrayCompat(extras, Notification.EXTRA_HISTORIC_MESSAGES)
-        val current = getParcelableArrayCompat(extras, Notification.EXTRA_MESSAGES)
-
-        val allBundles = buildList {
-            historic?.forEach { if (it is Bundle) add(it) }
-            current?.forEach { if (it is Bundle) add(it) }
-        }
-
-        for (b in allBundles.takeLast(10)) {
-            val senderPerson: Person? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                b.getParcelable("sender_person", Person::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                b.getParcelable("sender_person")
-            }
-            val senderName = senderPerson?.name?.toString()
-                ?: b.getCharSequence("sender")?.toString()
-                ?: "Me/User"
-            val msgText = b.getCharSequence("text")?.toString()?.trim().orEmpty()
-            if (msgText.isNotEmpty()) {
-                result.add("$senderName: $msgText")
-            }
-        }
-        return result
-    }
-
-    private fun getParcelableArrayCompat(extras: Bundle, key: String): Array<out Parcelable>? {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            extras.getParcelableArray(key, Parcelable::class.java)
-        } else {
-            @Suppress("DEPRECATION")
-            extras.getParcelableArray(key)
-        }
-    }
-
-    private fun resolveAppName(packageName: String): String {
-        return try {
-            val pm = applicationContext.packageManager
-            val info = pm.getApplicationInfo(packageName, 0)
-            pm.getApplicationLabel(info).toString()
-        } catch (_: Throwable) {
-            packageName
-        }
+    private fun readMessages(extras: Bundle, key: String): List<MessagingStyle.Message> {
+        val bundles = BundleCompat.getParcelableArray(extras, key, Parcelable::class.java) ?: return emptyList()
+        return MessagingStyle.Message.getMessagesFromBundleArray(bundles)
     }
 
     override fun onDestroy() {
@@ -239,4 +216,10 @@ class GatekeeperNotificationListener : NotificationListenerService() {
             return flat.contains(cn.flattenToString()) || flat.contains(cn.flattenToShortString())
         }
     }
+}
+
+internal fun messagingGroupStatus(reportedGroup: Boolean?, targetSdk: Int?, hasConversationTitle: Boolean): Boolean? {
+    // Before Android P, MessagingStyle used the presence of a conversation title to signal a group.
+    if (targetSdk != null && targetSdk < Build.VERSION_CODES.P) return reportedGroup == true || hasConversationTitle
+    return reportedGroup
 }

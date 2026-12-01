@@ -19,7 +19,8 @@ data class TriageVerdict(
     @SerialName("tier") val tier: TriageTier,
     @SerialName("urgent_title") val urgentTitle: String? = null,
     @SerialName("urgent_body") val urgentBody: String? = null,
-    @SerialName("summary_bullet") val summaryBullet: String? = null
+    @SerialName("summary_bullet") val summaryBullet: String? = null,
+    @SerialName("matched_hold_rule_id") val matchedHoldRuleId: Long? = null
 )
 
 object TriageContract {
@@ -78,6 +79,16 @@ object TriageContract {
                     "summary_bullet",
                     triageCopy("Crisp one-line digest summary (under 85 chars) when tier is SUMMARY; otherwise null.")
                 )
+                put(
+                    "matched_hold_rule_id",
+                    buildJsonObject {
+                        put("type", buildJsonArray {
+                            add(JsonPrimitive("integer"))
+                            add(JsonPrimitive("null"))
+                        })
+                        put("description", JsonPrimitive("ID of the supplied user rule that explicitly requests holding this notification in SUMMARY and whose conditions all match. Return null for all other decisions, including baseline summaries."))
+                    }
+                )
             }
         )
         put(
@@ -88,6 +99,7 @@ object TriageContract {
                 add(JsonPrimitive("urgent_title"))
                 add(JsonPrimitive("urgent_body"))
                 add(JsonPrimitive("summary_bullet"))
+                add(JsonPrimitive("matched_hold_rule_id"))
             }
         )
     }
@@ -104,9 +116,9 @@ Follow this decision hierarchy:
 2. **Relationship & Reciprocal Engagement Signals**:
    - Carefully weigh the provided Relationship & Engagement Context (whether the sender is a saved/starred contact or close relation, whether the user actively messages or replies to this sender/thread in SMS or in-app chats, recent call history, and nearby calendar events).
 3. **Default Baseline Policy (when no matching user rule overrides this specific sender & context)**:
-   - `URGENT`: A trusted person's message that needs timely attention, a time-sensitive verification code, critical security or emergency alerts, and imminent schedule or travel disruptions. Use the device's local time, deadlines, and relationship context to assess how much a delay would matter.
-   - `SUMMARY`: Routine personal or group messages that can wait, routine order/shipping/statement updates, informational updates, and non-urgent social notifications.
-   - `SPAM`: Unsolicited marketing promotions, coupon blasts, cold outreach, engagement bait, or repetitive ad notifications unrelated to an active user transaction.
+   - Alert on every incoming one-to-one text message (SMS, RCS, or a direct chat) by choosing `URGENT`, unless the message is spam. Routine questions, acknowledgments, and messages without a deadline all qualify. The sender may be unfamiliar or absent from contacts. When Android omits the conversation type, use the app, title, and message thread to identify direct texts.
+   - Choose `SPAM` for unsolicited marketing promotions, coupon blasts, scams, cold outreach, engagement bait, or repetitive ads unrelated to an active user transaction. Require evidence of spam in the message or its context.
+   - For other notifications, choose `URGENT` for time-sensitive verification codes, critical security or emergency alerts, imminent schedule or travel disruptions, and messages needing timely attention. Use `SUMMARY` for routine group messages, routine order/shipping/statement notifications, informational updates, and non-urgent social activity.
 
 Always generate `rationale` FIRST before selecting `tier`, explicitly checking who the sender is and whether every condition of any candidate user rule matches this exact sender and message. Android separately enforces Do Not Disturb and notification sound settings. Keep `summary_bullet`, `urgent_title`, and `urgent_body` clear and concise.
 """
@@ -121,7 +133,8 @@ Always generate `rationale` FIRST before selecting `tier`, explicitly checking w
         body: String,
         messagingThreadLines: List<String>,
         communicationDossierText: String,
-        memoryContextText: String
+        memoryContextText: String,
+        isGroupConversation: Boolean? = null
     ): String = buildString {
         appendLine("## Current Device Context")
         appendLine("- Local Time: $localTimeFormatted")
@@ -134,6 +147,12 @@ Always generate `rationale` FIRST before selecting `tier`, explicitly checking w
         appendLine("## Incoming Notification Payload")
         appendLine("- App: $appName ($packageName)")
         appendLine("- OS Category: ${category ?: "unspecified"}")
+        val conversationType = when (isGroupConversation) {
+            true -> "group"
+            false -> "one-to-one"
+            null -> "unspecified"
+        }
+        appendLine("- Android conversation type: $conversationType")
         appendLine("- Sender / Conversation: ${sender.ifBlank { "(none)" }}")
         appendLine("- Title: $title")
         appendLine("- Body: $body")

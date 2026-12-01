@@ -10,6 +10,7 @@ import com.personal.pixelagent.data.local.AgentDao
 import com.personal.pixelagent.data.local.NotificationRecordEntity
 import com.personal.pixelagent.data.local.TriageTier
 import com.personal.pixelagent.data.memory.MemoryRepository
+import com.personal.pixelagent.data.memory.RetrievedMemoryContext
 import com.personal.pixelagent.data.settings.SecureSettingsStore
 import com.personal.pixelagent.network.OpenAiResponsesClient
 import com.personal.pixelagent.observability.TraceLogger
@@ -40,8 +41,24 @@ data class CapturedNotificationPayload(
     val body: String,
     val messagingThreadLines: List<String>,
     val postedAt: Long,
-    val allowSound: Boolean
+    val allowSound: Boolean,
+    val isGroupConversation: Boolean? = null
 )
+
+internal fun TriageVerdict.applyDirectTextDefault(
+    isGroupConversation: Boolean?,
+    memories: RetrievedMemoryContext
+): TriageVerdict {
+    if (isGroupConversation != false || tier != TriageTier.SUMMARY) return this
+    val citedRuleExists = matchedHoldRuleId != null &&
+        (memories.standingDirectives + memories.relevantMemories).any { it.id == matchedHoldRuleId }
+    if (citedRuleExists) return this
+
+    return TriageVerdict(
+        rationale = "Direct texts alert by default. No matching user rule was cited to hold this message.",
+        tier = TriageTier.URGENT
+    )
+}
 
 class NotificationTriageEngine(
     private val context: Context,
@@ -114,12 +131,13 @@ class NotificationTriageEngine(
                 throw cancelled
             } catch (failure: Exception) {
                 val error = failure.message ?: failure::class.java.simpleName
-                val isDirect = payload.category == Notification.CATEGORY_MESSAGE || payload.isConversationShortcut
-                val fallbackTier = if (isDirect) TriageTier.PASSTHROUGH_ERROR else TriageTier.SUMMARY
+                val isMessage = payload.category == Notification.CATEGORY_MESSAGE ||
+                    payload.isConversationShortcut || payload.isGroupConversation != null
+                val fallbackTier = if (isMessage) TriageTier.PASSTHROUGH_ERROR else TriageTier.SUMMARY
                 Decision(
                     fallbackTier,
                     "Triage unavailable. Used the notification's Android metadata for fallback routing.",
-                    summaryLine = "[Untriaged] \${payload.title}: \${payload.body}",
+                    summaryLine = "[Untriaged] ${payload.title}: ${payload.body}",
                     error = error,
                     failure = failure
                 )
@@ -143,7 +161,7 @@ class NotificationTriageEngine(
                     postedAt = payload.postedAt,
                     reasoningRationale = decision.rationale,
                     tier = decision.tier,
-                    summaryLine = decision.summaryLine?.takeIf { it.isNotBlank() } ?: "\${payload.title}: \${payload.body}",
+                    summaryLine = decision.summaryLine?.takeIf { it.isNotBlank() } ?: "${payload.title}: ${payload.body}",
                     clearedFromDigest = opened,
                     errorContext = decision.error
                 )
@@ -196,7 +214,7 @@ class NotificationTriageEngine(
                 traceLogger.logError(
                     subsystem = "TRIAGE",
                     eventType = "TRIAGE_FAILURE_FAIL_OPEN",
-                    contextMessage = "Failed to triage notification from \${payload.appName} (\${payload.title})",
+                    contextMessage = "Failed to triage notification from ${payload.appName} (${payload.title})",
                     throwable = decision.failure
                 )
             } else if (!alreadyOpen || !settingsStore.isPrivateModeActive()) {
@@ -205,7 +223,7 @@ class NotificationTriageEngine(
                     subsystem = if (alreadyOpen) "GATEKEEPER" else "TRIAGE",
                     eventType = if (alreadyOpen) "SUPPRESSED_ALREADY_OPEN_THREAD" else "NOTIFICATION_VERDICT",
                     reasoningRationale = decision.rationale,
-                    decisionPayload = "id=$recordId tier=\${decision.tier.name} latency=\${elapsedMs}ms model=$triageModel effort=$effort app=\${payload.appName} title=\${payload.title}"
+                    decisionPayload = "id=$recordId tier=${decision.tier.name} latency=${elapsedMs}ms model=$triageModel effort=$effort app=${payload.appName} title=${payload.title}"
                 )
             }
         }
@@ -249,10 +267,8 @@ class NotificationTriageEngine(
                 shortcutId = payload.shortcutId
             )
         }
-        val memories = async {
-            val query = "\${payload.appName} \${payload.sender} \${payload.title} \${payload.body}".trim()
-            memoryRepository.retrieveContext(query, topK = 8)
-        }
+        val query = "${payload.appName} ${payload.sender} ${payload.title} ${payload.body}".trim()
+        val memories = memoryRepository.retrieveContext(query, topK = 8)
         val raw = interactionsClient.generateStructuredJson(
             model = model,
             systemInstruction = TriageContract.BASELINE_SYSTEM_INSTRUCTION,
@@ -266,7 +282,8 @@ class NotificationTriageEngine(
                 body = payload.body,
                 messagingThreadLines = payload.messagingThreadLines,
                 communicationDossierText = dossier.await().formatForPrompt(),
-                memoryContextText = memories.await().formatForPrompt()
+                memoryContextText = memories.formatForPrompt(),
+                isGroupConversation = payload.isGroupConversation
             ),
             jsonSchema = TriageContract.JSON_SCHEMA,
             thinkingLevel = effort
@@ -275,7 +292,7 @@ class NotificationTriageEngine(
         check(verdict.rationale.isNotBlank() && verdict.tier != TriageTier.PASSTHROUGH_ERROR) {
             "Invalid notification triage verdict."
         }
-        verdict
+        verdict.applyDirectTextDefault(payload.isGroupConversation, memories)
     }
 
     private fun TriageTier.showsUrgentAlert() = this == TriageTier.URGENT || this == TriageTier.PASSTHROUGH_ERROR

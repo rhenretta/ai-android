@@ -7,6 +7,7 @@ A standalone Android application (`com.personal.pixelagent`) built for Pixel dev
 ## Key Capabilities
 
 ### 1. Notification Triage and Summary
+- **Direct texts**. One-to-one SMS, RCS, and chat messages alert by default, including routine messages without a deadline. Spam is filtered, and an explicit user rule can send matching texts to the summary.
 - **Do Not Disturb and sound**. Android controls quiet schedules and exceptions. Pixel Agent allows sound for an urgent alert only when Android allows interruptions and the source channel permits sound. Android can play the source alert before its notification listener runs. Pixel Agent uses Android's ranking information to avoid repeating that sound.
 - **System and informational notifications**. Charging, weather, calls, alarms, ongoing services, and quiet status notifications stay in the Android shade.
 - **Notification updates and summaries**. Updates to the same active Android notification reuse its record and update any existing alert silently. Open **Notification summary** in the app or tap the shade preview to scroll through every held item.
