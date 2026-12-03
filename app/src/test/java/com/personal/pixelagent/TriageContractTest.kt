@@ -27,7 +27,7 @@ class TriageContractTest {
         val required = TriageContract.JSON_SCHEMA["required"]!!.jsonArray.map { it.jsonPrimitive.content }
         assertEquals(orderedKeys, required)
         assertEquals(false, TriageContract.JSON_SCHEMA["additionalProperties"]!!.jsonPrimitive.boolean)
-        for (field in listOf("urgent_title", "urgent_body", "summary_bullet")) {
+        for (field in listOf("urgent_body", "summary_bullet")) {
             val types = properties[field]!!.jsonObject["type"]!!.jsonArray.map { it.jsonPrimitive.content }
             assertEquals(listOf("string", "null"), types)
         }
@@ -40,7 +40,6 @@ class TriageContractTest {
         val verdict = TriageVerdict(
             rationale = "Direct message from a starred contact with active bidirectional reply history.",
             tier = TriageTier.URGENT,
-            urgentTitle = "Alex Rivera",
             urgentBody = "Are you free for a quick sync?"
         )
 
@@ -60,6 +59,18 @@ class TriageContractTest {
         val verdict = json.decodeFromString(TriageVerdict.serializer(), raw)
 
         assertEquals(42L, verdict.matchedHoldRuleId)
+    }
+
+    @Test
+    fun `an urgent alert keeps the original body unless it is long and has a shorter summary`() {
+        val verdict = TriageVerdict("Incoming message", TriageTier.URGENT, urgentBody = "Shortened text")
+        val original = "Hey!\nAre you free later?"
+        val longBody = "Message ".repeat(70)
+
+        assertEquals(original, verdict.alertBody(original))
+        assertEquals("Shortened text", verdict.alertBody(longBody))
+        assertEquals(longBody, verdict.copy(urgentBody = null).alertBody(longBody))
+        assertEquals(longBody, verdict.copy(urgentBody = " ").alertBody(longBody))
     }
 
     private fun promptFor(isGroupConversation: Boolean? = null): String =

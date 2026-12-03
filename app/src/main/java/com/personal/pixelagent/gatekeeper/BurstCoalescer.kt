@@ -15,24 +15,30 @@ class BurstCoalescer<T>(
     private val onReady: suspend (key: String, latestPayload: T) -> Unit
 ) {
     private val lock = Any()
-    private val pendingJobs = HashMap<String, Job>()
+    private val pendingJobs = HashMap<String, PendingJob<T>>()
 
     fun submit(key: String, payload: T) {
         val job = scope.launch(start = CoroutineStart.LAZY) {
             delay(windowMillis)
             onReady(key, payload)
         }
-        val previous = synchronized(lock) { pendingJobs.put(key, job) }
-        previous?.cancel()
+        val previous = synchronized(lock) { pendingJobs.put(key, PendingJob(payload, job)) }
+        previous?.job?.cancel()
         job.invokeOnCompletion {
             synchronized(lock) {
-                if (pendingJobs[key] === job) pendingJobs.remove(key)
+                if (pendingJobs[key]?.job === job) pendingJobs.remove(key)
             }
         }
         job.start()
     }
 
-    fun cancel(key: String) {
-        synchronized(lock) { pendingJobs.remove(key) }?.cancel()
+    fun cancel(key: String, matches: (T) -> Boolean = { true }) {
+        val removed = synchronized(lock) {
+            val pending = pendingJobs[key]
+            if (pending != null && matches(pending.payload)) pendingJobs.remove(key) else null
+        }
+        removed?.job?.cancel()
     }
+
+    private data class PendingJob<T>(val payload: T, val job: Job)
 }

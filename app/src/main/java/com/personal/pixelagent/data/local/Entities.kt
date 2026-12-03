@@ -107,7 +107,8 @@ data class NotificationRecordEntity(
     val tier: TriageTier,
     val summaryLine: String? = null,
     val clearedFromDigest: Boolean = false,
-    val errorContext: String? = null
+    val errorContext: String? = null,
+    val latestMessageAt: Long? = null
 )
 
 @Entity(

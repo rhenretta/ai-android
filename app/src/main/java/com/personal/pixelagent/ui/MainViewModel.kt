@@ -389,14 +389,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearDigest() {
+        val versions = uiState.value.digestItems.associate { it.id to it.postedAt }
         viewModelScope.launch {
-            dao.clearActiveDigest()
-            container.channelsManager.refreshLiveSummaryNotification(
-                activeDigestItems = dao.getActiveDigestItems(),
-                gatekeeperEnabled = container.settingsStore.isGatekeeperEnabled(),
-                degradedError = container.settingsStore.state.value.lastDegradedError
-            )
-            AgentVoiceWidgetProvider.requestRefresh(app)
+            container.triageEngine.clearDigestVersions(versions)
         }
     }
 

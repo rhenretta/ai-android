@@ -218,6 +218,7 @@ private fun DigestNotificationRow(
     onDemoteSpam: () -> Unit
 ) {
     var showWhy by rememberSaveable(record.id) { mutableStateOf(false) }
+    var showFullMessage by rememberSaveable(record.id) { mutableStateOf(false) }
 
     val relativeTime = remember(record.postedAt) {
         DateUtils.getRelativeTimeSpanString(
@@ -268,13 +269,20 @@ private fun DigestNotificationRow(
             style = MaterialTheme.typography.titleSmall,
             color = MaterialTheme.colorScheme.onSurface
         )
-        val summaryCopy = record.summaryLine?.takeIf { it.isNotBlank() } ?: record.body
-        if (summaryCopy.isNotBlank()) {
+        val summary = record.summaryLine?.takeIf { it.isNotBlank() }
+        val canShowFullMessage = summary != null && record.body.isNotBlank() && summary != record.body
+        val message = if (canShowFullMessage && showFullMessage) record.body else summary ?: record.body
+        if (message.isNotBlank()) {
             Text(
-                text = summaryCopy,
+                text = message,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        }
+        if (canShowFullMessage) {
+            TextButton(onClick = { showFullMessage = !showFullMessage }) {
+                Text(if (showFullMessage) "Show summary" else "Show full message")
+            }
         }
 
         AnimatedVisibility(visible = showWhy) {

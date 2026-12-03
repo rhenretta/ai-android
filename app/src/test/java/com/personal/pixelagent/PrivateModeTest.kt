@@ -1,5 +1,6 @@
 package com.personal.pixelagent
 
+import android.app.Notification
 import android.content.ContextWrapper
 import android.content.SharedPreferences
 import androidx.sqlite.db.SupportSQLiteQuery
@@ -24,6 +25,7 @@ import com.personal.pixelagent.data.settings.PrivateSessionBounds
 import com.personal.pixelagent.data.settings.SecureSettingsStore
 import com.personal.pixelagent.gatekeeper.ActionIntentCache
 import com.personal.pixelagent.gatekeeper.NotificationChannelsManager
+import com.personal.pixelagent.gatekeeper.alertConversationKey
 import com.personal.pixelagent.network.EmbeddingProvider
 import com.personal.pixelagent.network.OpenAiResponsesClient
 import com.personal.pixelagent.network.OpenAiVoiceCatalog
@@ -135,6 +137,56 @@ class PrivateModeTest {
         val fresh = checkNotNull(fakeDao.saveNotificationUpdate(original.copy(postedAt = 400L)))
         assertTrue(fresh.recordId != active)
         assertEquals(null, fresh.previous)
+    }
+
+    @Test
+    fun `urgent alerts share a conversation identity across Android keys`() {
+        val first = NotificationRecordEntity(
+            sbnKey = "0|com.example.chat|1",
+            packageName = "com.example.chat",
+            appName = "Example Chat",
+            sender = "Alex",
+            title = "Alex",
+            body = "Hello",
+            category = Notification.CATEGORY_MESSAGE,
+            reasoningRationale = "Incoming message",
+            tier = TriageTier.URGENT
+        )
+        val next = first.copy(sbnKey = "0|com.example.chat|2", sender = " alex ")
+        val shortcut = first.copy(shortcutId = "alex-123")
+
+        assertNotNull(first.alertConversationKey())
+        assertEquals(first.alertConversationKey(), next.alertConversationKey())
+        assertFalse(first.alertConversationKey() == next.copy(sender = "Sam").alertConversationKey())
+        assertFalse(first.alertConversationKey() == next.copy(packageName = "com.other.chat").alertConversationKey())
+        assertFalse(first.alertConversationKey() == next.copy(sbnKey = "10|com.example.chat|2").alertConversationKey())
+        assertEquals(shortcut.alertConversationKey(), shortcut.copy(sender = "Alex Rivera").alertConversationKey())
+    }
+
+    @Test
+    fun `clearing a shown digest preserves newer updates and promoted alerts`() = runTest {
+        val held = NotificationRecordEntity(
+            sbnKey = "unchanged",
+            packageName = "com.example",
+            appName = "Example",
+            sender = "Sender",
+            title = "Title",
+            body = "Original",
+            reasoningRationale = "Routine message",
+            tier = TriageTier.SUMMARY,
+            postedAt = 100L
+        )
+        val unchanged = fakeDao.insertNotificationRecord(held)
+        val updated = fakeDao.insertNotificationRecord(held.copy(sbnKey = "updated", postedAt = 200L))
+        val promoted = fakeDao.insertNotificationRecord(held.copy(sbnKey = "promoted", tier = TriageTier.URGENT))
+        val newlyArrived = fakeDao.insertNotificationRecord(held.copy(sbnKey = "newly-arrived"))
+
+        fakeDao.clearDigestVersions(mapOf(unchanged to 100L, updated to 100L, promoted to 100L))
+
+        assertTrue(fakeDao.getNotificationById(unchanged)!!.clearedFromDigest)
+        assertFalse(fakeDao.getNotificationById(updated)!!.clearedFromDigest)
+        assertFalse(fakeDao.getNotificationById(promoted)!!.clearedFromDigest)
+        assertFalse(fakeDao.getNotificationById(newlyArrived)!!.clearedFromDigest)
     }
 
     @Test
@@ -815,10 +867,22 @@ class PrivateModeTest {
         override suspend fun getOutstandingNotificationVersions(key: String): List<NotificationRecordEntity> =
             notifications.filter { it.sbnKey == key && !it.clearedFromDigest }
 
+        override suspend fun getUrgentNotificationsForPackage(
+            packageName: String,
+            includeClearedAfter: Long?
+        ): List<NotificationRecordEntity> = notifications.filter {
+            it.packageName == packageName && (it.tier == TriageTier.URGENT || it.tier == TriageTier.PASSTHROUGH_ERROR) &&
+                (!it.clearedFromDigest || (includeClearedAfter != null && it.postedAt > includeClearedAfter))
+        }.sortedWith(compareByDescending<NotificationRecordEntity> { it.postedAt }.thenByDescending { it.id })
+
         override fun observeActiveDigestItems(): Flow<List<NotificationRecordEntity>> =
             MutableStateFlow(emptyList())
 
-        override suspend fun getActiveDigestItems(): List<NotificationRecordEntity> = emptyList()
+        override suspend fun getActiveDigestItems(): List<NotificationRecordEntity> =
+            notifications.filter {
+                it.tier == TriageTier.SUMMARY && !it.clearedFromDigest &&
+                    getLatestNotificationForKey(it.sbnKey)?.id == it.id
+            }.sortedWith(compareByDescending<NotificationRecordEntity> { it.postedAt }.thenByDescending { it.id })
 
         override fun observeSpamRecords(): Flow<List<NotificationRecordEntity>> =
             MutableStateFlow(emptyList())

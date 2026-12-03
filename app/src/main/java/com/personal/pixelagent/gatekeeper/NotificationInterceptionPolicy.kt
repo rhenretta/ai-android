@@ -13,9 +13,6 @@ internal object NotificationInterceptionPolicy {
         ownPackageName: String
     ): Boolean = shouldLeaveInShade(readSource(notification, ranking), ownPackageName)
 
-    fun canAlert(notification: StatusBarNotification, ranking: Ranking?): Boolean =
-        canAlert(readSource(notification, ranking))
-
     internal fun shouldLeaveInShade(source: Source, ownPackageName: String): Boolean =
         source.packageName == ownPackageName ||
             source.packageName in PRESERVED_PACKAGES ||
@@ -24,8 +21,6 @@ internal object NotificationInterceptionPolicy {
             source.category in PRESERVED_CATEGORIES ||
             !canInterruptByDesign(source) ||
             !(source.hasSound || source.hasVibration)
-
-    internal fun canAlert(source: Source): Boolean = canInterruptByDesign(source) && source.hasSound
 
     // A channel's configuration survives a temporary Do Not Disturb filter. The posting
     // path applies the current interruption filter separately.

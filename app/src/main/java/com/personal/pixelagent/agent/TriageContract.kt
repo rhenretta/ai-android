@@ -17,13 +17,17 @@ import kotlinx.serialization.json.buildJsonObject
 data class TriageVerdict(
     @SerialName("rationale") val rationale: String,
     @SerialName("tier") val tier: TriageTier,
-    @SerialName("urgent_title") val urgentTitle: String? = null,
     @SerialName("urgent_body") val urgentBody: String? = null,
     @SerialName("summary_bullet") val summaryBullet: String? = null,
     @SerialName("matched_hold_rule_id") val matchedHoldRuleId: Long? = null
-)
+) {
+    internal fun alertBody(original: String): String = urgentBody
+        ?.takeIf { original.length > TriageContract.URGENT_BODY_SUMMARY_THRESHOLD && it.isNotBlank() && it.length < original.length }
+        ?: original
+}
 
 object TriageContract {
+    internal const val URGENT_BODY_SUMMARY_THRESHOLD = 500
 
     private fun triageCopy(description: String): JsonObject = buildJsonObject {
         put("type", buildJsonArray {
@@ -68,12 +72,8 @@ object TriageContract {
                     }
                 )
                 put(
-                    "urgent_title",
-                    triageCopy("Clear alert headline when tier is URGENT; otherwise null.")
-                )
-                put(
                     "urgent_body",
-                    triageCopy("Clear, informative alert text when tier is URGENT; otherwise null.")
+                    triageCopy("Brief summary when the URGENT notification body exceeds $URGENT_BODY_SUMMARY_THRESHOLD characters. Return null for all other notifications.")
                 )
                 put(
                     "summary_bullet",
@@ -96,7 +96,6 @@ object TriageContract {
             buildJsonArray {
                 add(JsonPrimitive("rationale"))
                 add(JsonPrimitive("tier"))
-                add(JsonPrimitive("urgent_title"))
                 add(JsonPrimitive("urgent_body"))
                 add(JsonPrimitive("summary_bullet"))
                 add(JsonPrimitive("matched_hold_rule_id"))
@@ -120,7 +119,7 @@ Follow this decision hierarchy:
    - Choose `SPAM` for unsolicited marketing promotions, coupon blasts, scams, cold outreach, engagement bait, or repetitive ads unrelated to an active user transaction. Require evidence of spam in the message or its context.
    - For other notifications, choose `URGENT` for time-sensitive verification codes, critical security or emergency alerts, imminent schedule or travel disruptions, and messages needing timely attention. Use `SUMMARY` for routine group messages, routine order/shipping/statement notifications, informational updates, and non-urgent social activity.
 
-Always generate `rationale` FIRST before selecting `tier`, explicitly checking who the sender is and whether every condition of any candidate user rule matches this exact sender and message. Android separately enforces Do Not Disturb and notification sound settings. Keep `summary_bullet`, `urgent_title`, and `urgent_body` clear and concise.
+Always generate `rationale` FIRST before selecting `tier`, explicitly checking who the sender is and whether every condition of any candidate user rule matches this exact sender and message. Android separately enforces Do Not Disturb and notification sound settings. Keep `summary_bullet` concise. Pixel Agent shows the original text for urgent alerts. Supply `urgent_body` only as a brief summary when the original body exceeds $URGENT_BODY_SUMMARY_THRESHOLD characters.
 """
 
     fun buildTriagePrompt(

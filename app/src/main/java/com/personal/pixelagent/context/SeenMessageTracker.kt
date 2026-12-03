@@ -145,7 +145,7 @@ class SeenMessageTracker(
         var anySummaryCleared = false
         for (record in cleared) {
             if (record.tier == TriageTier.URGENT || record.tier == TriageTier.PASSTHROUGH_ERROR) {
-                channelsManager.cancelUrgentNotification(record.id)
+                channelsManager.cancelUrgentNotification(record.id, sourcePostedAt = record.postedAt)
             }
             if (record.tier == TriageTier.SUMMARY) {
                 anySummaryCleared = true

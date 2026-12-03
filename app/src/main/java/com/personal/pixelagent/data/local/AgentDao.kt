@@ -119,6 +119,20 @@ interface AgentDao {
     @Query("SELECT * FROM notification_records WHERE sbnKey = :key AND clearedFromDigest = 0")
     suspend fun getOutstandingNotificationVersions(key: String): List<NotificationRecordEntity>
 
+    @Query(
+        """
+        SELECT * FROM notification_records
+        WHERE packageName = :packageName
+          AND tier IN ('URGENT', 'PASSTHROUGH_ERROR')
+          AND (clearedFromDigest = 0 OR postedAt > :includeClearedAfter)
+        ORDER BY postedAt DESC, id DESC
+        """
+    )
+    suspend fun getUrgentNotificationsForPackage(
+        packageName: String,
+        includeClearedAfter: Long? = null
+    ): List<NotificationRecordEntity>
+
     @Transaction
     suspend fun saveNotificationUpdate(record: NotificationRecordEntity): SavedNotificationUpdate? {
         val latest = getLatestNotificationForKey(record.sbnKey)
@@ -178,6 +192,16 @@ interface AgentDao {
 
     @Query("UPDATE notification_records SET clearedFromDigest = 1 WHERE tier = 'SUMMARY' AND clearedFromDigest = 0")
     suspend fun clearActiveDigest()
+
+    @Transaction
+    suspend fun clearDigestVersions(versions: Map<Long, Long>) {
+        if (versions.isEmpty()) return
+        getActiveDigestItems().forEach { record ->
+            if (versions[record.id] == record.postedAt) {
+                markNotificationVersionSeen(record.id, record.postedAt)
+            }
+        }
+    }
 
     @Query(
         """

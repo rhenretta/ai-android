@@ -14,12 +14,12 @@ import android.service.notification.StatusBarNotification
 import androidx.core.os.BundleCompat
 import com.personal.pixelagent.PixelAgentApp
 import com.personal.pixelagent.context.CommunicationContextEngine
-import com.personal.pixelagent.data.local.TriageTier
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class GatekeeperNotificationListener : NotificationListenerService() {
 
@@ -69,12 +69,16 @@ class GatekeeperNotificationListener : NotificationListenerService() {
 
         val conversationTitle = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()
         val sourceTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
-        val text = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()
-            ?: extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()
-            ?: ""
-
         val messages = readMessages(extras, Notification.EXTRA_MESSAGES)
         val historic = readMessages(extras, Notification.EXTRA_HISTORIC_MESSAGES)
+        val localUser = BundleCompat.getParcelable(extras, Notification.EXTRA_MESSAGING_PERSON, Person::class.java)
+        val latestIncoming = messages.lastOrNull { message ->
+            val sender = message.senderPerson
+            sender != null && sender != localUser
+        }
+        val text = latestIncoming?.text?.toString()?.takeIf { it.isNotBlank() }
+            ?: extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.takeIf { it.isNotBlank() }
+            ?: extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
         val threadLines = (historic + messages).takeLast(10).mapNotNull { message ->
             val messageText = message.text?.toString()?.trim().orEmpty()
             if (messageText.isBlank()) null else "${message.senderPerson?.name ?: "Me/User"}: $messageText"
@@ -101,13 +105,11 @@ class GatekeeperNotificationListener : NotificationListenerService() {
         val title = conversationTitle?.takeIf { it.isNotBlank() }
             ?: (groupShortcut?.longLabel ?: groupShortcut?.shortLabel)?.toString()
             ?: sourceTitle
-        val localUser = BundleCompat.getParcelable(extras, Notification.EXTRA_MESSAGING_PERSON, Person::class.java)
-        val latestSender = messages.asReversed().firstNotNullOfOrNull { message ->
-            message.senderPerson?.takeUnless { it == localUser }?.name?.toString()?.takeIf { it.isNotBlank() }
-        }
+        val latestSender = latestIncoming?.senderPerson?.name?.toString()?.takeIf { it.isNotBlank() }
         val sender = when {
             isGroupConversation == true -> title
             isMessagingStyle -> latestSender ?: title
+            notification.category == Notification.CATEGORY_MESSAGE -> title
             else -> extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.takeIf { it.isNotBlank() } ?: title
         }
         val shortcutId = notification.shortcutId
@@ -129,7 +131,7 @@ class GatekeeperNotificationListener : NotificationListenerService() {
         // 2. Dismiss the raw notification so unvetted clutter never piles up in the shade
         cancelNotification(sbn.key)
 
-        // Reuse the source notification's identity and avoid echoing a sound Android already played.
+        // Canceling the source can also cut short its sound. Let the mirrored alert check DND again when posted.
         val payload = CapturedNotificationPayload(
             sbnKey = sbn.key,
             shortcutId = shortcutId,
@@ -143,16 +145,15 @@ class GatekeeperNotificationListener : NotificationListenerService() {
             body = text.ifBlank { threadLines.lastOrNull().orEmpty() },
             messagingThreadLines = threadLines,
             postedAt = sbn.postTime,
-            allowSound = ranking != null && ranking.matchesInterruptionFilter() &&
-                ranking.lastAudiblyAlertedMillis < sbn.postTime &&
-                NotificationInterceptionPolicy.canAlert(sbn, ranking)
+            latestMessageAt = latestIncoming?.timestamp?.takeIf { it > 0L },
+            allowSound = currentInterruptionFilter == INTERRUPTION_FILTER_ALL
         )
 
         coalescer.submit(sbn.key, payload)
     }
 
     private fun leaveInShade(app: PixelAgentApp, sbn: StatusBarNotification) {
-        coalescer.cancel(sbn.key)
+        coalescer.cancel(sbn.key) { it.postedAt <= sbn.postTime }
         listenerScope.launch {
             app.container.triageEngine.releaseToSource(sbn.key, sbn.postTime)
         }
@@ -164,37 +165,54 @@ class GatekeeperNotificationListener : NotificationListenerService() {
         reason: Int
     ) {
         if (sbn == null) return
-        if (sbn.packageName == applicationContext.packageName &&
-            (reason == REASON_CLICK || reason == REASON_CANCEL || reason == REASON_CANCEL_ALL)
-        ) {
-            val extras = sbn.notification.extras
-            val explicitRecordId = extras?.getLong(NotificationChannelsManager.EXTRA_PIXEL_RECORD_ID, -1L) ?: -1L
-            if (explicitRecordId <= 0L) return
-            val sourcePostedAt = extras?.getLong(NotificationChannelsManager.EXTRA_PIXEL_SOURCE_POSTED_AT, -1L) ?: -1L
-            val subText = extras?.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString().orEmpty()
-            val app = applicationContext as? PixelAgentApp ?: return
+        val app = applicationContext as? PixelAgentApp ?: return
+        val userRemoved = reason == REASON_CLICK || reason == REASON_CANCEL || reason == REASON_CANCEL_ALL
+        if (sbn.packageName != app.packageName) {
+            // Our own interception reports REASON_LISTENER_CANCEL and leaves the routed card active.
+            if (userRemoved || reason == REASON_APP_CANCEL || reason == REASON_APP_CANCEL_ALL) {
+                leaveInShade(app, sbn)
+            }
+            return
+        }
 
-            listenerScope.launch {
-                val dao = app.container.database.agentDao()
-                val matched = dao.getNotificationById(explicitRecordId) ?: return@launch
-                if (matched.tier != TriageTier.URGENT && matched.tier != TriageTier.PASSTHROUGH_ERROR) return@launch
-                if (sourcePostedAt < 0L && matched.postedAt > sbn.postTime) return@launch
-                val seenVersion = sourcePostedAt.takeIf { it >= 0L } ?: matched.postedAt
-                if (dao.markNotificationVersionSeen(matched.id, seenVersion) == 0) return@launch
+        if (!userRemoved) return
+        val extras = sbn.notification.extras ?: return
+        val recordId = extras.getLong(NotificationChannelsManager.EXTRA_PIXEL_RECORD_ID, -1L)
+        if (recordId <= 0L) return
+        val sourcePostedAt = extras.getLong(NotificationChannelsManager.EXTRA_PIXEL_SOURCE_POSTED_AT, -1L)
+            .takeIf { it >= 0L }
+        val conversationKey = extras.getString(NotificationChannelsManager.EXTRA_PIXEL_CONVERSATION_KEY)
+        listenerScope.launch {
+            val cleared = app.container.triageEngine.dismissUrgentAlert(
+                recordId,
+                sourcePostedAt,
+                sbn.postTime,
+                conversationKey
+            )
+            if (cleared.isEmpty()) return@launch
 
-                if (reason == REASON_CLICK) {
-                    val senderKey = CommunicationContextEngine.buildSenderKey(
-                        matched.packageName,
-                        matched.shortcutId,
-                        matched.sender.ifBlank { matched.title }
-                    )
-                    app.container.actionIntentCache.recordEngagement(
-                        senderKey = senderKey,
-                        packageName = matched.packageName,
-                        displayName = matched.sender.ifBlank { subText },
-                        opened = true
-                    )
+            val sourceVersions = cleared.associate { it.sbnKey to it.postedAt }
+            withContext(Dispatchers.Main.immediate) {
+                val activeMatches = getActiveNotifications(sourceVersions.keys.toTypedArray()).orEmpty()
+                    .filter { active -> sourceVersions[active.key]?.let { active.postTime <= it } == true }
+                if (activeMatches.isNotEmpty()) {
+                    cancelNotifications(activeMatches.map { it.key }.toTypedArray())
                 }
+            }
+
+            if (reason == REASON_CLICK) {
+                val matched = cleared.firstOrNull { it.id == recordId } ?: return@launch
+                val senderKey = CommunicationContextEngine.buildSenderKey(
+                    matched.packageName,
+                    matched.shortcutId,
+                    matched.sender.ifBlank { matched.title }
+                )
+                app.container.actionIntentCache.recordEngagement(
+                    senderKey = senderKey,
+                    packageName = matched.packageName,
+                    displayName = matched.sender.ifBlank { matched.title },
+                    opened = true
+                )
             }
         }
     }

@@ -175,7 +175,7 @@ class OpenAiClientsAndToolsTest {
                 {
                   "type": "message",
                   "role": "assistant",
-                  "content": [{"type": "output_text", "text": "{\"rationale\":\"Verified sender and topic.\",\"tier\":\"URGENT\",\"urgent_title\":\"Contact A\",\"urgent_body\":\"Checking in\",\"summary_bullet\":null}"}]
+                  "content": [{"type": "output_text", "text": "{\"rationale\":\"Verified sender and topic.\",\"tier\":\"URGENT\",\"urgent_body\":null,\"summary_bullet\":null,\"matched_hold_rule_id\":null}"}]
                 }
               ]
             }

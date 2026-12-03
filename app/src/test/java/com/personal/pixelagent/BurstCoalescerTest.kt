@@ -79,4 +79,21 @@ class BurstCoalescerTest {
         assertEquals(listOf("original", "update"), started)
         assertEquals(listOf("update"), delivered)
     }
+
+    @Test
+    fun `removing a source notification only cancels matching pending versions`() = runTest {
+        val delivered = mutableListOf<Pair<String, Long>>()
+        val coalescer = BurstCoalescer<Long>(scope = backgroundScope, windowMillis = 150L) { key, postedAt ->
+            delivered.add(key to postedAt)
+        }
+
+        coalescer.submit("updated", 100L)
+        coalescer.submit("updated", 200L)
+        coalescer.submit("removed", 100L)
+        coalescer.cancel("updated") { it <= 100L }
+        coalescer.cancel("removed") { it <= 100L }
+        advanceTimeBy(200L)
+
+        assertEquals(listOf("updated" to 200L), delivered)
+    }
 }

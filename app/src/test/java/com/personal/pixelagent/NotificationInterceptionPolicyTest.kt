@@ -48,16 +48,13 @@ class NotificationInterceptionPolicyTest {
             message.copy(isGrouped = true, groupAlertBehavior = Notification.GROUP_ALERT_SUMMARY)
         )
         assertTrue(quiet.all { NotificationInterceptionPolicy.shouldLeaveInShade(it, appPackage) })
-        assertTrue(quiet.none { NotificationInterceptionPolicy.canAlert(it) })
     }
 
     @Test
-    fun `permits processing interruptive messages and never promotes vibration to sound`() {
+    fun `permits processing messages that alert with sound or vibration`() {
         assertFalse(NotificationInterceptionPolicy.shouldLeaveInShade(message, appPackage))
-        assertTrue(NotificationInterceptionPolicy.canAlert(message))
 
         val vibrationOnly = message.copy(hasSound = false, hasVibration = true)
         assertFalse(NotificationInterceptionPolicy.shouldLeaveInShade(vibrationOnly, appPackage))
-        assertFalse(NotificationInterceptionPolicy.canAlert(vibrationOnly))
     }
 }

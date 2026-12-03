@@ -42,8 +42,18 @@ data class CapturedNotificationPayload(
     val messagingThreadLines: List<String>,
     val postedAt: Long,
     val allowSound: Boolean,
-    val isGroupConversation: Boolean? = null
+    val isGroupConversation: Boolean? = null,
+    val latestMessageAt: Long? = null
 )
+
+internal fun NotificationRecordEntity.alertConversationKey(): String? {
+    if (category != Notification.CATEGORY_MESSAGE && shortcutId.isNullOrBlank() && threadMessagesJson == "[]") return null
+    val participant = sender.ifBlank { title }
+    if (participant.isBlank() || (participant == appName && shortcutId.isNullOrBlank())) return null
+    val senderKey = CommunicationContextEngine.buildSenderKey(packageName, shortcutId, participant)
+    // Android keys start with the user ID. Keep personal and work profile alerts separate.
+    return "${sbnKey.substringBefore('|', "")}|$senderKey"
+}
 
 internal fun TriageVerdict.applyDirectTextDefault(
     isGroupConversation: Boolean?,
@@ -83,17 +93,22 @@ class NotificationTriageEngine(
         val threadJson = json.encodeToString(payload.messagingThreadLines)
         val latest = dao.getLatestNotificationForKey(payload.sbnKey)
         if (latest != null && latest.postedAt > payload.postedAt) return
+        val sameIncomingMessage = payload.latestMessageAt != null && payload.latestMessageAt == latest?.latestMessageAt
         if (latest != null && latest.errorContext == null &&
-            (!latest.clearedFromDigest || latest.postedAt == payload.postedAt) &&
+            (sameIncomingMessage || !latest.clearedFromDigest || latest.postedAt == payload.postedAt) &&
             latest.title == payload.title && latest.body == payload.body && latest.sender == payload.sender &&
-            latest.threadMessagesJson == threadJson && latest.category == payload.category &&
-            latest.shortcutId == payload.shortcutId
+            (sameIncomingMessage || latest.threadMessagesJson == threadJson) && latest.category == payload.category &&
+            latest.shortcutId == payload.shortcutId && latest.latestMessageAt == payload.latestMessageAt
         ) {
             actionIntentCache.bindRecordId(latest.id, payload.sbnKey)
             if (!latest.clearedFromDigest && latest.tier.showsUrgentAlert()) {
                 routingMutex.withLock {
                     if (dao.getNotificationById(latest.id) == latest) {
-                        channelsManager.updateUrgentActions(latest.id, actionIntentCache.getByRecordId(latest.id))
+                        channelsManager.updateUrgentActions(
+                            latest.id,
+                            actionIntentCache.getByRecordId(latest.id),
+                            sourcePostedAt = latest.postedAt
+                        )
                     }
                 }
             }
@@ -126,7 +141,7 @@ class NotificationTriageEngine(
         } else {
             try {
                 val verdict = requestVerdict(payload, triageModel, effort)
-                Decision(verdict.tier, verdict.rationale, verdict.summaryBullet, verdict.urgentTitle, verdict.urgentBody)
+                Decision(verdict.tier, verdict.rationale, verdict.summaryBullet, verdict.alertBody(payload.body))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -147,28 +162,36 @@ class NotificationTriageEngine(
         routingMutex.withLock {
             currentCoroutineContext().ensureActive()
             val opened = alreadyOpen || isConversationOpen(payload)
+            val record = NotificationRecordEntity(
+                sbnKey = payload.sbnKey,
+                shortcutId = payload.shortcutId,
+                packageName = payload.packageName,
+                appName = payload.appName,
+                sender = payload.sender,
+                title = payload.title,
+                body = payload.body,
+                threadMessagesJson = threadJson,
+                category = payload.category,
+                postedAt = payload.postedAt,
+                reasoningRationale = decision.rationale,
+                tier = decision.tier,
+                summaryLine = decision.summaryLine?.takeIf { it.isNotBlank() } ?: "${payload.title}: ${payload.body}",
+                clearedFromDigest = opened,
+                errorContext = decision.error,
+                latestMessageAt = payload.latestMessageAt
+            )
+            val conversationKey = record.alertConversationKey().takeIf { decision.tier.showsUrgentAlert() }
+            val threadAlerts = if (conversationKey != null) {
+                dao.getUrgentNotificationsForPackage(record.packageName, includeClearedAfter = record.postedAt)
+                    .filter { it.alertConversationKey() == conversationKey }
+            } else emptyList()
+            val newerAlert = threadAlerts.firstOrNull { it.postedAt > record.postedAt }
             val saved = dao.saveNotificationUpdate(
-                NotificationRecordEntity(
-                    sbnKey = payload.sbnKey,
-                    shortcutId = payload.shortcutId,
-                    packageName = payload.packageName,
-                    appName = payload.appName,
-                    sender = payload.sender,
-                    title = payload.title,
-                    body = payload.body,
-                    threadMessagesJson = threadJson,
-                    category = payload.category,
-                    postedAt = payload.postedAt,
-                    reasoningRationale = decision.rationale,
-                    tier = decision.tier,
-                    summaryLine = decision.summaryLine?.takeIf { it.isNotBlank() } ?: "${payload.title}: ${payload.body}",
-                    clearedFromDigest = opened,
-                    errorContext = decision.error
-                )
+                record.copy(clearedFromDigest = opened || newerAlert?.clearedFromDigest == true)
             ) ?: return@withLock
             val recordId = saved.recordId
             val previous = saved.previous
-            val showUrgent = !opened && decision.tier.showsUrgentAlert()
+            val showUrgent = !opened && newerAlert == null && decision.tier.showsUrgentAlert()
             saved.superseded.filter { it.tier.showsUrgentAlert() }.forEach {
                 channelsManager.cancelUrgentNotification(it.id)
             }
@@ -178,15 +201,18 @@ class NotificationTriageEngine(
                 channelsManager.postUrgentBreakthrough(
                     recordId = recordId,
                     appName = payload.appName,
-                    title = decision.urgentTitle?.takeIf { it.isNotBlank() } ?: payload.title,
-                    body = decision.urgentBody?.takeIf { it.isNotBlank() } ?: payload.body,
+                    title = payload.title,
+                    body = decision.urgentBody ?: payload.body,
                     cachedActions = actionIntentCache.getByRecordId(recordId),
                     isErrorPassthrough = decision.tier == TriageTier.PASSTHROUGH_ERROR,
-                    allowSound = payload.allowSound && previous?.tier?.showsUrgentAlert() != true,
-                    sourcePostedAt = payload.postedAt
+                    sourcePostedAt = payload.postedAt,
+                    allowSound = payload.allowSound,
+                    conversationKey = conversationKey,
+                    supersededRecordIds = threadAlerts.filter { !it.clearedFromDigest && it.id != recordId }
+                        .map { it.id }.toSet()
                 )
             } else if (previous?.tier?.showsUrgentAlert() == true) {
-                channelsManager.cancelUrgentNotification(recordId)
+                channelsManager.cancelUrgentNotification(recordId, sourcePostedAt = previous.postedAt)
             }
 
             val oldError = settingsStore.state.value.lastDegradedError
@@ -231,11 +257,38 @@ class NotificationTriageEngine(
 
     suspend fun releaseToSource(key: String, postedAt: Long) = routingMutex.withLock {
         val retired = dao.retireNotificationVersions(key, postedAt)
-        retired.filter { it.tier.showsUrgentAlert() }.forEach { channelsManager.cancelUrgentNotification(it.id) }
+        retired.filter { it.tier.showsUrgentAlert() }.forEach {
+            channelsManager.cancelUrgentNotification(it.id, sourcePostedAt = it.postedAt)
+        }
         if (retired.any { it.tier == TriageTier.SUMMARY }) {
             refreshDigest()
             AgentVoiceWidgetProvider.requestRefresh(context)
         }
+    }
+
+    suspend fun dismissUrgentAlert(
+        recordId: Long,
+        sourcePostedAt: Long?,
+        mirroredPostedAt: Long,
+        conversationKey: String?
+    ): List<NotificationRecordEntity> = routingMutex.withLock {
+        val dismissed = dao.getNotificationById(recordId) ?: return@withLock emptyList()
+        val through = sourcePostedAt ?: dismissed.postedAt.takeIf { it <= mirroredPostedAt }
+            ?: return@withLock emptyList()
+        val represented = if (conversationKey != null) {
+            dao.getUrgentNotificationsForPackage(dismissed.packageName)
+                .filter { it.alertConversationKey() == conversationKey }
+        } else if (dismissed.tier.showsUrgentAlert()) listOf(dismissed) else emptyList()
+        represented.filter {
+            val wasShown = it.postedAt < through || (it.postedAt == through && it.id <= recordId)
+            wasShown && dao.markNotificationVersionSeen(it.id, it.postedAt) > 0
+        }
+    }
+
+    suspend fun clearDigestVersions(versions: Map<Long, Long>) = routingMutex.withLock {
+        dao.clearDigestVersions(versions)
+        refreshDigest()
+        AgentVoiceWidgetProvider.requestRefresh(context)
     }
 
     private suspend fun refreshDigest() {
@@ -301,7 +354,6 @@ class NotificationTriageEngine(
         val tier: TriageTier,
         val rationale: String,
         val summaryLine: String?,
-        val urgentTitle: String? = null,
         val urgentBody: String? = null,
         val error: String? = null,
         val failure: Exception? = null
