@@ -1,9 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Pixel Agent</string>
-    <string name="notification_listener_label">Pixel Agent Gatekeeper</string>
-    <string name="accessibility_service_label">Pixel Agent Chat Context Observer</string>
-    <string name="widget_label">Pixel Agent Voice &amp; Chat</string>
-    <string name="widget_description">1-tap synchronous voice chat and instant text composer with live Gatekeeper summary status.</string>
-    <string name="accessibility_service_description">Observes active conversation threads in messaging apps so your AI Gatekeeper knows which conversations you are actively participating in. Password fields are never read.</string>
+    <string name="app_name">Joan</string>
+    <string name="notification_listener_label">Joan notification review</string>
+    <string name="accessibility_service_label">Joan conversation detection</string>
+    <string name="widget_label">Joan</string>
+    <string name="widget_description">See how many notifications Joan held, type a message or start talking.</string>
+    <string name="accessibility_service_description">Joan checks which conversation is open so she can clear matching alerts. She can use visible messages to help sort future notifications.</string>
+    <string name="widget_empty">No held alerts</string>
+    <string name="widget_compose">Message Joan</string>
+    <string name="widget_talk">Talk to Joan</string>
 </resources>

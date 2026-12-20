@@ -178,7 +178,7 @@ class SeenMessageTracker(
                 subsystem = "GATEKEEPER",
                 eventType = "AUTO_DISMISSED_SEEN_NOTIFICATION",
                 reasoningRationale = reason,
-                decisionPayload = "clearedIds=${cleared.map { it.id }} app=${cleared.first().appName} sender=${cleared.first().sender.ifBlank { cleared.first().title }}"
+                decisionPayload = "clearedIds=${cleared.map { it.id }}"
             )
         }
     }

@@ -26,5 +26,8 @@ captures/
 *.keystore
 *.jks
 
+# Runtime model copies from the paired Jetson. See scripts/sync_wake_models.sh.
+/app/src/main/assets/wake/
+
 # macOS
 .DS_Store

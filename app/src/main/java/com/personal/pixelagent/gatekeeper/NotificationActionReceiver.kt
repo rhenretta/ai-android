@@ -23,7 +23,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
                         val versions = if (ids != null && times != null) {
                             ids.zip(times).toMap()
                         } else {
-                            app.container.database.agentDao().getActiveDigestItems().associate { it.id to it.postedAt }
+                            emptyMap()
                         }
                         app.container.triageEngine.clearDigestVersions(versions)
                     } finally {

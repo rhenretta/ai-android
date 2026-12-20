@@ -1,174 +1,185 @@
 package com.personal.pixelagent.agent
 
-import com.personal.pixelagent.data.local.AgentDao
-import com.personal.pixelagent.data.local.ConversationTurnEntity
-import com.personal.pixelagent.data.local.TurnModality
-import com.personal.pixelagent.data.local.TurnRole
-import com.personal.pixelagent.data.memory.MemoryRepository
+import com.personal.pixelagent.data.local.*
 import com.personal.pixelagent.data.settings.SecureSettingsStore
-import com.personal.pixelagent.network.OpenAiResponsesClient
-import com.personal.pixelagent.observability.TraceLogger
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import com.personal.pixelagent.network.*
+import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.*
 
-data class ChatTurnResult(
-    val replyText: String,
-    val exitedPrivateMode: Boolean
-)
+data class ChatTurnResult(val replyText: String, val exitedPrivateMode: Boolean)
 
+/** Only the Jetson chooses what enters shared history. Never upload the old phone timeline. */
 class TextChatOrchestrator(
     private val dao: AgentDao,
-    private val settingsStore: SecureSettingsStore,
-    private val memoryRepository: MemoryRepository,
-    private val interactionsClient: OpenAiResponsesClient,
-    private val toolExecutor: AgentToolExecutor,
-    private val traceLogger: TraceLogger
+    private val settings: SecureSettingsStore,
+    private val transport: JoanTransport,
+    private val executor: AgentToolExecutor
 ) {
-    private val sessionId = UUID.randomUUID().toString()
-    private val timeFmt = SimpleDateFormat("EEEE, MMM d, yyyy h:mm a z", Locale.US)
+    private val syncing = Mutex()
+    private val sending = Mutex()
+    private val ids = AtomicLong(-1)
+    private val generation = AtomicLong()
+    private val shared = MutableStateFlow<List<ConversationTurnEntity>>(emptyList())
+    private val transient = MutableStateFlow<List<ConversationTurnEntity>>(emptyList())
+    private val previews = java.util.concurrent.ConcurrentHashMap<String, Set<Long>>()
+    private var cursor = 0L
+    private var identity: String? = null
 
-    suspend fun sendUserMessage(rawMessage: String): ChatTurnResult {
-        val message = rawMessage.trim()
-        require(message.isNotEmpty()) { "Message cannot be empty." }
+    val timeline: Flow<List<ConversationTurnEntity>> = combine(
+        settings.state, shared, transient, dao.observeConversationTimeline()
+    ) { snapshot, history, live, receipts ->
+        if (snapshot.privateModeActive) live.filter { it.sessionId == "private" }
+        else ((if (snapshot.isPaired) history else emptyList()) +
+            receipts.filter { it.role == TurnRole.ACTION_RECEIPT } +
+            live.filterNot { it.sessionId == "private" }).sortedBy { it.timestamp }
+    }
 
-        // Clear any stale turn-scoped exit marker
-        toolExecutor.consumeLastExitedPrivateBounds()
+    fun clearTemporary() {
+        generation.incrementAndGet()
+        previews.clear()
+        transient.update { list -> list.filter { it.sessionId == "private" } }
+    }
 
-        val userTurnId = dao.insertConversationTurn(
-            ConversationTurnEntity(
-                sessionId = sessionId,
-                modality = TurnModality.TEXT,
-                role = TurnRole.USER,
-                text = message
-            )
-        )
+    fun resetPrivate() {
+        generation.incrementAndGet()
+        previews.clear()
+        transient.value = emptyList()
+    }
 
-        val priorTurns = dao.getRecentDialogueTurns(limit = 14)
-            .filter { it.id != userTurnId }
-            .reversed()
-            .map { turn ->
-                when (turn.role) {
-                    TurnRole.USER -> OpenAiResponsesClient.buildUserTextStep(turn.text)
-                    else -> OpenAiResponsesClient.buildModelTextStep(turn.text)
-                }
-            }
+    private suspend fun lookupStatus() {
+        val id = settings.uncertainRequest ?: return
+        val result = transport.request("status", buildJsonObject { put("request_id", id) })
+        if (result.string("state") == "pending") throw IOException("Joan is still processing the previous message.")
+        withContext(Dispatchers.IO) { settings.uncertainRequest = null }
+        // An uncertain send remains a distinct turn. Never send the draft again
+        // in the same operation that discovers its outcome, even after restart.
+        if (result.string("state") == "completed") {
+            throw IOException("Joan finished the previous request. Review Chat before sending again.")
+        }
+        throw IOException("Joan couldn’t verify the last request. Check its outcome before trying again.")
+    }
 
-        val systemInstruction = buildAssistantSystemInstruction(
-            dao = dao,
-            settingsStore = settingsStore,
-            memoryRepository = memoryRepository,
-            queryHint = message,
-            formattedNow = timeFmt.format(Date())
-        )
-
+    suspend fun refresh() {
+        if (!settings.isPaired || settings.isPrivateModeActive() || !syncing.tryLock()) return
         try {
-            val replyText = interactionsClient.runToolConversationTurn(
-                model = settingsStore.getChatModel(),
-                systemInstruction = systemInstruction,
-                priorDialogueSteps = priorTurns,
-                userMessage = message,
-                tools = toolExecutor.buildFunctionToolsJson(),
-                toolHandler = { fc ->
-                    toolExecutor.executeTool(
-                        name = fc.name,
-                        args = fc.arguments,
-                        sessionId = sessionId,
-                        modality = TurnModality.TEXT,
-                        triggeringTurnId = userTurnId
+            if (identity != settings.pairing) {
+                shared.value = emptyList()
+                cursor = 0L
+                identity = settings.pairing
+            }
+            val check = if (settings.uncertainRequest != null && sending.tryLock()) {
+                try { runCatching { lookupStatus() }.exceptionOrNull() } finally { sending.unlock() }
+            } else null
+            do {
+                val page = transport.request("history", buildJsonObject { put("after", cursor) })
+                if (settings.isPrivateModeActive() || identity != settings.pairing) return
+                val next = page["cursor"]?.jsonPrimitive?.longOrNull ?: return
+                val incoming = page.getValue("turns").jsonArray.mapNotNull { raw ->
+                    val turn = raw.jsonObject
+                    val id = turn["id"]?.jsonPrimitive?.longOrNull ?: return@mapNotNull null
+                    if (id <= 0 || turn["temporary"] == JsonPrimitive(true)) return@mapNotNull null
+                    val origin = turn.string("source").takeIf { it == "phone" || it == "home" } ?: "joan"
+                    ConversationTurnEntity(
+                        id = Long.MIN_VALUE + id, sessionId = origin,
+                        modality = if (turn.string("modality") == "voice") TurnModality.VOICE else TurnModality.TEXT,
+                        role = when (turn.string("role")) {
+                            "assistant" -> TurnRole.ASSISTANT
+                            "user" -> TurnRole.USER
+                            else -> return@mapNotNull null
+                        },
+                        text = turn.string("text"),
+                        timestamp = turn["timestamp_ms"]?.jsonPrimitive?.longOrNull ?: System.currentTimeMillis()
                     )
                 }
-            ).trim().ifBlank { "Done." }
-
-            val exitedBounds = toolExecutor.consumeLastExitedPrivateBounds()
-            if (exitedBounds != null) {
-                // Permanently erase everything from the entry request through this exit request (and do not persist the exit reply)
-                toolExecutor.purgePrivateBounds(exitedBounds)
-                return ChatTurnResult(replyText = replyText, exitedPrivateMode = true)
-            }
-
-            dao.insertConversationTurn(
-                ConversationTurnEntity(
-                    sessionId = sessionId,
-                    modality = TurnModality.TEXT,
-                    role = TurnRole.ASSISTANT,
-                    text = replyText
-                )
-            )
-            return ChatTurnResult(replyText = replyText, exitedPrivateMode = false)
-        } catch (t: Throwable) {
-            val exitedBoundsOnErr = toolExecutor.consumeLastExitedPrivateBounds()
-            if (exitedBoundsOnErr != null) {
-                toolExecutor.purgePrivateBounds(exitedBoundsOnErr)
-            } else if (!settingsStore.isPrivateModeActive()) {
-                traceLogger.logError(
-                    subsystem = "TEXT_CHAT",
-                    eventType = "CHAT_TURN_ERROR",
-                    contextMessage = "Failed to process text chat turn",
-                    throwable = t
-                )
-            }
-            throw t
+                shared.update { (it + incoming).distinctBy { turn -> turn.id }.takeLast(250) }
+                page.getValue("turns").jsonArray.forEach { raw ->
+                    val turn = raw.jsonObject
+                    if (turn.string("role") == "assistant") {
+                        previews.remove(turn.string("request_id"))?.let { replaced ->
+                            transient.update { turns -> turns.filterNot { it.id in replaced } }
+                        }
+                    }
+                }
+                if (next <= cursor) break
+                cursor = next
+            } while (page["has_more"] == JsonPrimitive(true))
+            if (check != null) throw check
+        } finally {
+            syncing.unlock()
         }
     }
 
-    companion object {
-        suspend fun buildAssistantSystemInstruction(
-            dao: AgentDao,
-            settingsStore: SecureSettingsStore,
-            memoryRepository: MemoryRepository,
-            queryHint: String,
-            formattedNow: String
-        ): String {
-            val activeRules = runCatching { memoryRepository.listActiveMemories() }
-                .getOrDefault(emptyList())
-            val memories = if (activeRules.isEmpty()) {
-                "Currently 0 active rules or custom memories."
-            } else {
-                activeRules.joinToString("\n") { m ->
-                    "- [memory_id=${m.id} | category=${m.category.name}] ${m.content}"
-                }
+    private fun turn(private: Boolean, role: TurnRole, text: String) = ConversationTurnEntity(
+        id = ids.getAndDecrement(), sessionId = if (private) "private" else "temporary",
+        modality = TurnModality.TEXT, role = role, text = text
+    )
+
+    suspend fun sendUserMessage(rawMessage: String): ChatTurnResult = sending.withLock {
+        val message = rawMessage.trim()
+        require(message.isNotEmpty()) { "Message cannot be empty." }
+        val private = settings.isPrivateModeActive()
+        when (message.lowercase().trimEnd('.', '!').removePrefix("please ").removeSuffix(" now")) {
+            "go into private mode", "enter private mode", "start private mode" -> {
+                executor.enterPrivateMode("Private Mode selected", "private", TurnModality.TEXT)
+                return@withLock ChatTurnResult("Private Mode is on.", false)
             }
-
-            val digestItems = dao.getActiveDigestItems()
-            val digestPreview = if (digestItems.isEmpty()) {
-                "Currently 0 held items in the Live Summary."
-            } else {
-                digestItems.take(10).joinToString("\n") {
-                    "- [id=${it.id}] ${it.appName} (${it.sender}): ${it.title} — ${it.body.take(120)} | Rationale: ${it.reasoningRationale}"
-                }
+            "exit private mode", "end private mode", "leave private mode" -> {
+                if (private) executor.exitPrivateModeAndPurge()
+                return@withLock ChatTurnResult("Private Mode is off.", true)
             }
-
-            val isPrivateMode = settingsStore.isPrivateModeActive()
-
-            return """
-You are the user's personal AI Assistant living directly on their Pixel 7 Pro.
-Current Local Time: $formattedNow
-Current Spoken Voice Persona: ${settingsStore.getVoiceName()}
-Gatekeeper Enabled: ${settingsStore.isGatekeeperEnabled()}. Android controls Do Not Disturb schedules and exceptions.
-Notification Triage Model: ${settingsStore.getTriageModel()} (reasoning effort: ${settingsStore.getTriageThinkingLevel()})
-Private Mode Active: $isPrivateMode
-
-## Core Responsibilities
-1. **Autonomous Rule Lifecycle — Inspect, Create, Edit & Delete (`list_memories`, `update_memory`, `delete_memory`, `remember_preference_or_fact`)**:
-   - You directly manage all notification rules and user memories via tool calls—never ask the user to edit or delete rules manually.
-   - **Always Check Existing Rules First**: Review `## Active Rules & Memories` below (or call `list_memories` to fetch the latest live list, especially mid-conversation after prior edits) before touching rules.
-   - **Edit Existing Rules In Place (`update_memory`)**: Whenever the user refines, narrows, clarifies, or changes an existing rule—or when rescuing/discussing a misclassified notification caused by an existing rule—call `update_memory` with that rule's `memory_id` and revised `updated_memory_statement`. **NEVER** create a second counter-rule or exception rule on top of an existing rule when editing the existing rule in place resolves it cleanly.
-   - **Delete Rules (`delete_memory`)**: Whenever the user asks to delete, remove, forget, or stop applying a rule—or when cleaning up a duplicate or superseded rule—call `delete_memory` with its `memory_id`.
-   - **Create New Rules (`remember_preference_or_fact`)**: Only call `remember_preference_or_fact` when adding a genuinely new rule, preference, relationship, or expectation that is not already covered by an existing `memory_id`, preserving exact sender/app/topic scope. (Exception: While `Private Mode Active: true`, do NOT save memories unless explicitly requested, as any memory created during Private Mode is erased on exit.)
-   - When confirming a rule edit or deletion, briefly mention the rule (`#<memory_id>`) and what changed.
-2. **Private Mode (`set_private_mode`)**: Whenever the user asks in natural language (via text or voice) to enter private mode, incognito mode, or speak off the record, call `set_private_mode` with `enabled = true` and clearly confirm that Private Mode is active and the on-device session from their request to enter through their request to exit will be deleted upon exit. Whenever the user asks to exit, leave, or end private mode, call `set_private_mode` with `enabled = false` and briefly confirm that Private Mode has ended and the on-device session has been permanently deleted.
-3. **Full Transparency & Rescue**: You have access to `query_notifications` (including your own `reasoning_rationale` for every URGENT, SUMMARY, and SPAM decision), `reclassify_or_rescue_notification`, and `lookup_contact_and_history` (Contacts, SMS history, Call Logs, Calendar, and observed 3rd-party chat threads). Remember that `reclassify_or_rescue_notification` only moves the notification itself—if an existing rule needs to be edited or deleted as well, also call `update_memory` or `delete_memory`.
-4. **Dynamic Self-Configuration of Voice**: If the user asks to change your voice or asks for a type/style of voice, first call `search_available_voices` to inspect OpenAI Realtime voice options, pick the best match for their description, and call `switch_agent_voice` with that exact `voice_id`.
-5. **Concise, Calm Communication**: Keep answers natural, direct, and concise—never cluttered.
-
-## Active Held Summary Items
-$digestPreview
-
-## Active Rules & Memories
-$memories
-            """.trimIndent()
+        }
+        check(settings.isPaired) { "Pair with Joan first." }
+        if (!private) lookupStatus()
+        val id = UUID.randomUUID().toString()
+        val epoch = generation.get()
+        val input = turn(private, TurnRole.USER, message)
+        val output = turn(private, TurnRole.ASSISTANT, "")
+        val stream = StringBuilder()
+        transient.update { it + input }
+        if (!private) previews[id] = setOf(input.id, output.id)
+        fun removePreview() {
+            previews.remove(id)
+            transient.update { turns -> turns.filterNot { it.id == input.id || it.id == output.id } }
+        }
+        fun display(text: String) {
+            if (generation.get() != epoch || private != settings.isPrivateModeActive()) return
+            transient.update { turns ->
+                if (input !in turns) turns
+                else turns.filterNot { it.id == output.id } + output.copy(text = text)
+            }
+        }
+        try {
+            if (!private) withContext(Dispatchers.IO) { settings.uncertainRequest = id }
+            val result = transport.request("chat", buildJsonObject {
+                put("text", message)
+                put("private", private)
+            }, id) { event ->
+                if (event.string("op") == "delta") display(stream.append(event.string("text")).toString())
+            }
+            if (!private) withContext(Dispatchers.IO) { settings.uncertainRequest = null }
+            val reply = result.string("text")
+            display(reply)
+            if (!private && result["temporary"] != JsonPrimitive(true)) {
+                runCatching { refresh() }
+            } else previews.remove(id)
+            ChatTurnResult(reply, false)
+        } catch (e: Exception) {
+            removePreview()
+            if (e is DeviceLockedException) {
+                // The local lock check rejected this turn before it left the phone.
+                if (!private) withContext(Dispatchers.IO) {
+                    if (settings.uncertainRequest == id) settings.uncertainRequest = null
+                }
+                throw e
+            }
+            if (e is CancellationException || e is JoanRejected || private) throw e
+            throw IOException("Reply unconfirmed. Check the conversation before repeating this request.", e)
         }
     }
 }

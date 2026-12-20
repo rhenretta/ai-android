@@ -13,48 +13,36 @@ import com.personal.pixelagent.gatekeeper.ActionIntentCache
 import com.personal.pixelagent.gatekeeper.NotificationChannelsManager
 import com.personal.pixelagent.gatekeeper.NotificationTriageEngine
 import com.personal.pixelagent.gatekeeper.ZenModeController
-import com.personal.pixelagent.network.OpenAiEmbeddingClient
-import com.personal.pixelagent.network.OpenAiResponsesClient
-import com.personal.pixelagent.network.OpenAiVoiceCatalog
+import com.personal.pixelagent.network.JoanClient
+import com.personal.pixelagent.network.PhoneTools
+import com.personal.pixelagent.ui.RecommendationFeed
+import kotlinx.coroutines.launch
+import android.app.KeyguardManager
 import com.personal.pixelagent.observability.TraceLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
-import java.util.concurrent.TimeUnit
 
-class AppContainer(context: Context) {
+class AppContainer(context: Context, scope: CoroutineScope) {
     private val appContext = context.applicationContext
 
     val database: AppDatabase = AppDatabase.getInstance(appContext)
     val settingsStore: SecureSettingsStore = SecureSettingsStore(appContext)
     val traceLogger: TraceLogger = TraceLogger(database.agentDao())
 
-    val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectionPool(ConnectionPool(4, 25, TimeUnit.SECONDS))
-        .retryOnConnectionFailure(true)
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
-        .pingInterval(20, TimeUnit.SECONDS)
-        .build()
+    private val keyguard = appContext.getSystemService(KeyguardManager::class.java)
+    private val http = OkHttpClient()
+    val joan: JoanClient = JoanClient(settingsStore,
+        { identity, listener -> identity.connect(http, listener) },
+        scope, { !keyguard.isDeviceLocked }, ::phoneTools)
 
-    val embeddingClient: OpenAiEmbeddingClient = OpenAiEmbeddingClient(
-        httpClient = httpClient,
-        apiKeyProvider = { settingsStore.getApiKeyOrThrow() }
-    )
-
-    val interactionsClient: OpenAiResponsesClient = OpenAiResponsesClient(
-        httpClient = httpClient,
-        apiKeyProvider = { settingsStore.getApiKeyOrThrow() }
-    )
-
-    val voicesClient = OpenAiVoiceCatalog()
+    private fun phoneTools() =
+        PhoneTools(appContext, database.agentDao(), toolExecutor, actionIntentCache, triageEngine::clearDigestVersions)
 
     val memoryRepository: MemoryRepository = MemoryRepository(
         dao = database.agentDao(),
-        embeddingClient = embeddingClient,
+        embeddingClient = null,
         traceLogger = traceLogger
     )
 
@@ -86,8 +74,7 @@ class AppContainer(context: Context) {
         settingsStore = settingsStore,
         contextEngine = contextEngine,
         seenMessageTracker = seenMessageTracker,
-        memoryRepository = memoryRepository,
-        interactionsClient = interactionsClient,
+        joan = joan,
         actionIntentCache = actionIntentCache,
         channelsManager = channelsManager,
         traceLogger = traceLogger
@@ -98,21 +85,31 @@ class AppContainer(context: Context) {
         dao = database.agentDao(),
         settingsStore = settingsStore,
         memoryRepository = memoryRepository,
-        voicesClient = voicesClient,
-        contextEngine = contextEngine,
         actionIntentCache = actionIntentCache,
         channelsManager = channelsManager,
         traceLogger = traceLogger
     )
 
-    val chatOrchestrator: TextChatOrchestrator = TextChatOrchestrator(
-        dao = database.agentDao(),
-        settingsStore = settingsStore,
-        memoryRepository = memoryRepository,
-        interactionsClient = interactionsClient,
-        toolExecutor = toolExecutor,
-        traceLogger = traceLogger
-    )
+    val chatOrchestrator = TextChatOrchestrator(database.agentDao(), settingsStore, joan, toolExecutor)
+    internal val picks = RecommendationFeed(settingsStore, joan)
+
+    init {
+        scope.launch(Dispatchers.Main.immediate) { picks.runSync(joan.status) }
+        toolExecutor.onPrivateModeChanged = { enabled, _ ->
+            chatOrchestrator.resetPrivate()
+            if (!enabled && settingsStore.isPaired) scope.launch {
+                joan.endPrivateSession()
+            }
+        }
+        scope.launch {
+            if (settingsStore.isPrivateModeActive()) toolExecutor.exitPrivateModeAndPurge()
+            joan.ensureConnected()
+        }
+        val connectivity = appContext.getSystemService(android.net.ConnectivityManager::class.java)
+        connectivity.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: android.net.Network) = joan.ensureConnected()
+        })
+    }
 }
 
 class PixelAgentApp : Application() {
@@ -122,7 +119,7 @@ class PixelAgentApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        container = AppContainer(this)
+        container = AppContainer(this, applicationScope)
         container.seenMessageTracker.start()
     }
 }

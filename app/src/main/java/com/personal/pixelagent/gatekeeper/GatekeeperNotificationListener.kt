@@ -19,11 +19,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.channels.Channel
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.withContext
 
 class GatekeeperNotificationListener : NotificationListenerService() {
 
     private val listenerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val versions = ConcurrentHashMap<String, Long>()
+    private val admissions = Channel<CapturedNotificationPayload>(128)
     private lateinit var coalescer: BurstCoalescer<CapturedNotificationPayload>
 
     override fun onCreate() {
@@ -33,14 +37,63 @@ class GatekeeperNotificationListener : NotificationListenerService() {
             scope = listenerScope,
             windowMillis = 150L
         ) { _, latestPayload ->
-            app.container.triageEngine.evaluateAndRoute(latestPayload)
+            val container = app.container
+            try {
+                container.triageEngine.evaluateAndRoute(latestPayload)
+                container.settingsStore.finished(latestPayload.sbnKey, latestPayload.postedAt)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                container.settingsStore.setLastDegradedError("Notification saved. Waiting for recovery.")
+            }
+        }
+        // Preserve admission order for the journal. Network decisions run independently.
+        listenerScope.launch(Dispatchers.IO) {
+            for (item in admissions) {
+                val key = item.sbnKey
+                if (versions[key] != item.postedAt) continue
+                val saved = runCatching { app.container.settingsStore.stage(item) }.getOrDefault(false)
+                if (!saved) {
+                    versions.remove(key, item.postedAt)
+                    continue // Original is still in the shade.
+                }
+                val intercepted = withContext(Dispatchers.Main.immediate) {
+                    runCatching {
+                        if (versions[key] != item.postedAt || !app.container.joan.listenerReady ||
+                            !app.container.settingsStore.isPaired ||
+                            !app.container.settingsStore.isGatekeeperEnabled() ||
+                            !app.container.channelsManager.canPostNotifications() ||
+                            getActiveNotifications(arrayOf(key)).orEmpty().none { it.postTime == item.postedAt }
+                        ) false else {
+                            cancelNotification(key)
+                            coalescer.submit(key, item)
+                            true
+                        }
+                    }.getOrDefault(false)
+                }
+                versions.remove(key, item.postedAt)
+                if (!intercepted) app.container.settingsStore.finished(key, item.postedAt)
+            }
         }
     }
 
     override fun onListenerConnected() {
         super.onListenerConnected()
         val app = applicationContext as? PixelAgentApp ?: return
-        listenerScope.launch {
+        val container = app.container
+        container.joan.listenerReady = true
+        container.joan.ensureConnected()
+        val originals = activeNotifications.orEmpty().associate { it.key to it.postTime }
+        listenerScope.launch(Dispatchers.IO) {
+            for (item in container.settingsStore.pendingNotifications()) {
+                if (versions.containsKey(item.sbnKey)) continue
+                val latest = container.database.agentDao().getLatestNotificationForKey(item.sbnKey)
+                if ((originals[item.sbnKey] ?: 0L) < item.postedAt &&
+                    (latest?.postedAt ?: 0L) < item.postedAt) {
+                    container.triageEngine.evaluateAndRoute(item, recovering = true)
+                }
+                container.settingsStore.finished(item.sbnKey, item.postedAt)
+            }
             app.container.zenModeController.removeLegacyGatekeeperRule()
             val activeDigest = app.container.database.agentDao().getActiveDigestItems()
             app.container.channelsManager.refreshLiveSummaryNotification(
@@ -56,7 +109,7 @@ class GatekeeperNotificationListener : NotificationListenerService() {
         val app = applicationContext as? PixelAgentApp ?: return
         if (sbn.packageName == app.packageName) return
         val ranking = Ranking().takeIf { rankingMap?.getRanking(sbn.key, it) == true }
-        if (!app.container.settingsStore.isGatekeeperEnabled() || !app.container.settingsStore.hasApiKey() ||
+        if (!app.container.settingsStore.isGatekeeperEnabled() || !app.container.settingsStore.isPaired ||
             !app.container.channelsManager.canPostNotifications() ||
             NotificationInterceptionPolicy.shouldLeaveInShade(sbn, ranking, app.packageName)
         ) {
@@ -83,7 +136,7 @@ class GatekeeperNotificationListener : NotificationListenerService() {
             val messageText = message.text?.toString()?.trim().orEmpty()
             if (messageText.isBlank()) null else "${message.senderPerson?.name ?: "Me/User"}: $messageText"
         }
-        if (conversationTitle.isNullOrBlank() && sourceTitle.isBlank() && text.isBlank() && threadLines.isEmpty()) {
+        if (!ScreeningPolicy.readable(text)) {
             leaveInShade(app, sbn)
             return
         }
@@ -128,10 +181,6 @@ class GatekeeperNotificationListener : NotificationListenerService() {
             notification = notification
         )
 
-        // 2. Dismiss the raw notification so unvetted clutter never piles up in the shade
-        cancelNotification(sbn.key)
-
-        // Canceling the source can also cut short its sound. Let the mirrored alert check DND again when posted.
         val payload = CapturedNotificationPayload(
             sbnKey = sbn.key,
             shortcutId = shortcutId,
@@ -146,15 +195,22 @@ class GatekeeperNotificationListener : NotificationListenerService() {
             messagingThreadLines = threadLines,
             postedAt = sbn.postTime,
             latestMessageAt = latestIncoming?.timestamp?.takeIf { it > 0L },
+            // Keep the conversation title as sender for existing thread rules and grouping.
+            // An absent MessagingStyle author must never turn the title into a person.
+            latestIncomingAuthor = latestSender.orEmpty(),
             allowSound = currentInterruptionFilter == INTERRUPTION_FILTER_ALL
         )
 
-        coalescer.submit(sbn.key, payload)
+        coalescer.cancel(sbn.key) { it.postedAt <= sbn.postTime }
+        versions[sbn.key] = sbn.postTime
+        if (!admissions.trySend(payload).isSuccess) leaveInShade(app, sbn)
     }
 
     private fun leaveInShade(app: PixelAgentApp, sbn: StatusBarNotification) {
         coalescer.cancel(sbn.key) { it.postedAt <= sbn.postTime }
+        versions[sbn.key]?.takeIf { it <= sbn.postTime }?.let { versions.remove(sbn.key, it) }
         listenerScope.launch {
+            app.container.settingsStore.finished(sbn.key, sbn.postTime)
             app.container.triageEngine.releaseToSource(sbn.key, sbn.postTime)
         }
     }
@@ -222,7 +278,15 @@ class GatekeeperNotificationListener : NotificationListenerService() {
         return MessagingStyle.Message.getMessagesFromBundleArray(bundles)
     }
 
+    override fun onListenerDisconnected() {
+        (applicationContext as? PixelAgentApp)?.container?.joan?.listenerReady = false
+        super.onListenerDisconnected()
+        requestRebind(ComponentName(this, GatekeeperNotificationListener::class.java))
+    }
+
     override fun onDestroy() {
+        (applicationContext as? PixelAgentApp)?.container?.joan?.listenerReady = false
+        admissions.close()
         super.onDestroy()
         listenerScope.cancel()
     }

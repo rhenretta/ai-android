@@ -17,7 +17,7 @@ import com.personal.pixelagent.voice.LiveVoiceForegroundService
 import kotlinx.coroutines.launch
 
 /**
- * 4x1 Home-Screen Material You Pill Widget:
+ * 4x1 Joan widget:
  * - Left status zone: Calm summary state (taps into Main Workspace)
  * - Keyboard button: Opens Main Workspace with keyboard pre-focused (`EXTRA_FOCUS_KEYBOARD`)
  * - Mic / Stop button: Launches Translucent Floating Voice Sheet (or hangs up active voice in 1 tap)
@@ -86,41 +86,42 @@ class AgentVoiceWidgetProvider : AppWidgetProvider() {
 
         when {
             voiceState.isActive && (voiceState.isPrivateMode || settings.privateModeActive) -> {
-                statusLabel = "Private · ${voiceState.activeVoiceName}"
+                statusLabel = "Private voice"
                 dotDrawable = R.drawable.widget_dot_private
             }
             voiceState.isActive -> {
-                statusLabel = "Live · ${voiceState.activeVoiceName}"
+                statusLabel = "Voice active"
                 dotDrawable = R.drawable.widget_dot_active
             }
             settings.privateModeActive -> {
                 statusLabel = "Private Mode"
                 dotDrawable = R.drawable.widget_dot_private
             }
-            !settings.hasApiKey -> {
-                statusLabel = "Tap to finish setup"
+            !settings.isPaired -> {
+                statusLabel = "Pair with Joan"
                 dotDrawable = R.drawable.widget_dot_paused
             }
             !settings.lastDegradedError.isNullOrBlank() -> {
-                statusLabel = "Offline pass-through"
+                statusLabel = "Check filtering"
                 dotDrawable = R.drawable.widget_dot_paused
             }
             !settings.gatekeeperEnabled -> {
-                statusLabel = "Gatekeeper paused"
+                statusLabel = "Filtering paused"
                 dotDrawable = R.drawable.widget_dot_paused
             }
             digestCount > 0 -> {
-                statusLabel = "Quiet · $digestCount in summary"
+                statusLabel = "$digestCount held quietly"
                 dotDrawable = R.drawable.widget_dot_active
             }
             else -> {
-                statusLabel = "All clear"
+                statusLabel = "No held alerts"
                 dotDrawable = R.drawable.widget_dot_active
             }
         }
 
         val openWorkspaceIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(MainActivity.EXTRA_OPEN_DIGEST, digestCount > 0)
         }
         val openWorkspacePending = NotificationChannelsManager.createBackgroundAllowedActivityPendingIntent(
             context,
@@ -183,6 +184,9 @@ class AgentVoiceWidgetProvider : AppWidgetProvider() {
                     context.getColor(R.color.widget_btn_primary_fg)
                 )
             }
+            views.setContentDescription(
+                R.id.widget_btn_voice, if (voiceState.isActive) "End voice" else "Talk to Joan"
+            )
             views.setOnClickPendingIntent(R.id.widget_btn_voice, voiceActionPending)
 
             mgr.updateAppWidget(widgetId, views)

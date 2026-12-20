@@ -33,6 +33,7 @@ import kotlin.math.sqrt
 class AudioDuplexController(
     context: Context,
     private val scope: CoroutineScope,
+    private val onCaptureError: () -> Unit = {},
     private val onMicPcm24kChunk: (ByteArray, Int) -> Unit
 ) {
     private val audioManager: AudioManager = context.getSystemService(AudioManager::class.java)
@@ -125,7 +126,11 @@ class AudioDuplexController(
         recordJob = scope.launch(Dispatchers.IO) {
             val buffer = ByteArray(INPUT_SAMPLE_RATE * 2 / 10) // 100ms of 16-bit mono PCM
             while (isActive) {
-                val read = record.read(buffer, 0, buffer.size)
+                val read = runCatching { record.read(buffer, 0, buffer.size) }.getOrDefault(-1)
+                if (read < 0) {
+                    if (isActive) onCaptureError()
+                    break
+                }
                 if (read > 0) {
                     if (!isMuted) {
                         _rmsLevel.value = computeNormalizedRms(buffer, read)
@@ -175,6 +180,11 @@ class AudioDuplexController(
                 receivedFrames += pcmBytes.size / 2
             }
         }
+    }
+
+    fun isPlaying(): Boolean = synchronized(playbackLock) {
+        val track = audioTrack ?: return@synchronized false
+        (track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL) < receivedFrames
     }
 
     fun flushPlaybackImmediately(interruptedItemId: String? = null): Int? {

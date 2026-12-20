@@ -6,7 +6,6 @@ import android.content.SharedPreferences
 import androidx.sqlite.db.SupportSQLiteQuery
 import com.personal.pixelagent.agent.AgentToolExecutor
 import com.personal.pixelagent.agent.TextChatOrchestrator
-import com.personal.pixelagent.context.CommunicationContextEngine
 import com.personal.pixelagent.data.local.AgentDao
 import com.personal.pixelagent.data.local.ConversationTurnEntity
 import com.personal.pixelagent.data.local.MemoryCategory
@@ -27,8 +26,10 @@ import com.personal.pixelagent.gatekeeper.ActionIntentCache
 import com.personal.pixelagent.gatekeeper.NotificationChannelsManager
 import com.personal.pixelagent.gatekeeper.alertConversationKey
 import com.personal.pixelagent.network.EmbeddingProvider
-import com.personal.pixelagent.network.OpenAiResponsesClient
-import com.personal.pixelagent.network.OpenAiVoiceCatalog
+import com.personal.pixelagent.network.JoanTransport
+import kotlinx.coroutines.flow.first
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import com.personal.pixelagent.observability.TraceLogger
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -38,10 +39,6 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import okhttp3.OkHttpClient
-import okhttp3.mockwebserver.MockResponse
-import okhttp3.mockwebserver.MockWebServer
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -51,60 +48,32 @@ import org.junit.Test
 
 class PrivateModeTest {
 
-    private lateinit var server: MockWebServer
-    private lateinit var httpClient: OkHttpClient
     private lateinit var fakeDao: InMemoryAgentDao
     private lateinit var settingsStore: SecureSettingsStore
     private lateinit var toolExecutor: AgentToolExecutor
-    private lateinit var orchestrator: TextChatOrchestrator
 
     @Before
     fun setUp() {
-        server = MockWebServer()
-        server.start()
-        httpClient = OkHttpClient.Builder().build()
-
         fakeDao = InMemoryAgentDao()
         settingsStore = SecureSettingsStore(InMemorySharedPreferences()).apply {
-            saveApiKey("test-api-key")
+            savePairing("test", "test-pairing")
         }
 
         val stubContext = ContextWrapper(null)
         val traceLogger = TraceLogger(fakeDao)
         val fakeEmbedder = EmbeddingProvider { FloatArray(8) { 0.25f } }
         val memoryRepo = MemoryRepository(fakeDao, fakeEmbedder, traceLogger)
-        val interactionsClient = OpenAiResponsesClient(
-            httpClient = httpClient,
-            apiKeyProvider = { settingsStore.getApiKeyOrThrow() },
-            baseUrl = server.url("/")
-        )
-        val voicesClient = OpenAiVoiceCatalog()
 
         toolExecutor = AgentToolExecutor(
             appContext = stubContext,
             dao = fakeDao,
             settingsStore = settingsStore,
             memoryRepository = memoryRepo,
-            voicesClient = voicesClient,
-            contextEngine = CommunicationContextEngine(stubContext, fakeDao),
             actionIntentCache = ActionIntentCache(fakeDao),
             channelsManager = NotificationChannelsManager(stubContext),
             traceLogger = traceLogger
         )
 
-        orchestrator = TextChatOrchestrator(
-            dao = fakeDao,
-            settingsStore = settingsStore,
-            memoryRepository = memoryRepo,
-            interactionsClient = interactionsClient,
-            toolExecutor = toolExecutor,
-            traceLogger = traceLogger
-        )
-    }
-
-    @After
-    fun tearDown() {
-        server.shutdown()
     }
 
     @Test
@@ -255,200 +224,29 @@ class PrivateModeTest {
     }
 
     @Test
-    fun `text conversation entering and exiting private mode permanently deletes entry request through exit request`() = runTest {
-        // 1. Seed pre-private state that MUST survive Private Mode exit
-        val preUserTurnId = fakeDao.insertConversationTurn(
-            ConversationTurnEntity(
-                sessionId = "s1",
-                modality = TurnModality.TEXT,
-                role = TurnRole.USER,
-                text = "Normal question from earlier morning"
-            )
-        )
-        val preAssistantTurnId = fakeDao.insertConversationTurn(
-            ConversationTurnEntity(
-                sessionId = "s1",
-                modality = TurnModality.TEXT,
-                role = TurnRole.ASSISTANT,
-                text = "Normal answer from earlier morning"
-            )
-        )
-        val durableMemoryId = fakeDao.insertMemory(
-            MemoryEntity(
-                category = MemoryCategory.STANDING_DIRECTIVE,
-                content = "Always allow urgent family alerts",
-                sourceSummary = "Baseline user directive",
-                embeddingBlob = null
-            )
-        )
-        fakeDao.insertTraceLog(
-            TraceLogEntity(
-                subsystem = "MEMORY",
-                eventType = "SAVE_MEMORY",
-                reasoningRationale = "Pre-private memory audit",
-                decisionPayload = "id=$durableMemoryId",
-                errorStack = null
-            )
-        )
-
-        assertFalse(settingsStore.isPrivateModeActive())
-
-        // 2. Turn A: User asks to enter Private Mode -> Model calls set_private_mode(enabled = true)
-        server.enqueue(
-            MockResponse().setResponseCode(200).setBody(
-                """
-                {
-                  "id": "pm_enter_1",
-                  "status": "completed",
-                  "output": [
-                    {
-                      "type": "function_call",
-                      "id": "fc_fc_pm_on",
-                      "call_id": "fc_pm_on",
-                      "name": "set_private_mode",
-                      "arguments": "{\"rationale\":\"User requested entering private mode.\",\"enabled\":true}"
-                    }
-                  ]
-                }
-                """.trimIndent()
-            )
-        )
-        server.enqueue(
-            MockResponse().setResponseCode(200).setBody(
-                """
-                {
-                  "id": "pm_enter_2",
-                  "status": "completed",
-                  "output": [
-                    {
-                      "type": "message",
-                      "role": "assistant",
-                      "content": [{"type": "output_text", "text": "Private Mode is active. Everything from your entry request until you exit will be permanently deleted."}]
-                    }
-                  ]
-                }
-                """.trimIndent()
-            )
-        )
-
-        val enterResult = orchestrator.sendUserMessage("Please go into private mode")
-        assertFalse(enterResult.exitedPrivateMode)
-        assertTrue(settingsStore.isPrivateModeActive())
-        assertTrue(fakeDao.turnsSnapshot().size >= 5) // 2 pre-turns + entry user + receipt + assistant reply
-
-        // 3. Turn B: Private conversation + temporary memory + background TRIAGE trace
-        server.enqueue(
-            MockResponse().setResponseCode(200).setBody(
-                """
-                {
-                  "id": "pm_mid_1",
-                  "status": "completed",
-                  "output": [
-                    {
-                      "type": "function_call",
-                      "id": "fc_fc_temp_mem",
-                      "call_id": "fc_temp_mem",
-                      "name": "remember_preference_or_fact",
-                      "arguments": "{\"rationale\":\"User asked to note something temporarily inside private session.\",\"category\":\"ACTIVE_EXPECTATION\",\"memory_statement\":\"Confidential note during private session\"}"
-                    }
-                  ]
-                }
-                """.trimIndent()
-            )
-        )
-        server.enqueue(
-            MockResponse().setResponseCode(200).setBody(
-                """
-                {
-                  "id": "pm_mid_2",
-                  "status": "completed",
-                  "output": [
-                    {
-                      "type": "message",
-                      "role": "assistant",
-                      "content": [{"type": "output_text", "text": "Noted temporarily for this private session."}]
-                    }
-                  ]
-                }
-                """.trimIndent()
-            )
-        )
-
-        orchestrator.sendUserMessage("Confidential discussion topic inside private mode")
-        assertEquals(2, fakeDao.getActiveMemories().size)
-
-        // Simulate an unrelated background notification triage trace arriving while Private Mode is active
-        fakeDao.insertTraceLog(
-            TraceLogEntity(
-                subsystem = "TRIAGE",
-                eventType = "NOTIFICATION_SUMMARY",
-                reasoningRationale = "Routine background app update.",
-                decisionPayload = "tier=SUMMARY",
-                errorStack = null
-            )
-        )
-
-        // 4. Turn C: User asks to exit Private Mode -> Model calls set_private_mode(enabled = false)
-        server.enqueue(
-            MockResponse().setResponseCode(200).setBody(
-                """
-                {
-                  "id": "pm_exit_1",
-                  "status": "completed",
-                  "output": [
-                    {
-                      "type": "function_call",
-                      "id": "fc_fc_pm_off",
-                      "call_id": "fc_pm_off",
-                      "name": "set_private_mode",
-                      "arguments": "{\"rationale\":\"User requested exiting private mode and erasing private history.\",\"enabled\":false}"
-                    }
-                  ]
-                }
-                """.trimIndent()
-            )
-        )
-        server.enqueue(
-            MockResponse().setResponseCode(200).setBody(
-                """
-                {
-                  "id": "pm_exit_2",
-                  "status": "completed",
-                  "output": [
-                    {
-                      "type": "message",
-                      "role": "assistant",
-                      "content": [{"type": "output_text", "text": "Private Mode exited and conversation deleted."}]
-                    }
-                  ]
-                }
-                """.trimIndent()
-            )
-        )
-
-        val exitResult = orchestrator.sendUserMessage("Exit private mode now")
-        assertTrue(exitResult.exitedPrivateMode)
-        assertFalse(settingsStore.isPrivateModeActive())
-        assertTrue(fakeDao.walCheckpointCount >= 1)
-
-        // Verify ONLY pre-private turns remain (entry request, private turns, exit request, and exit reply are ALL gone)
-        val remainingTurns = fakeDao.turnsSnapshot()
-        assertEquals(2, remainingTurns.size)
-        assertEquals(listOf(preUserTurnId, preAssistantTurnId), remainingTurns.map { it.id })
-        assertTrue(remainingTurns.none { it.text.contains("private", ignoreCase = true) })
-        assertTrue(remainingTurns.none { it.text.contains("Confidential", ignoreCase = true) })
-
-        // Verify temporary memory created during Private Mode was permanently deleted while pre-private memory survived
-        val remainingMemories = fakeDao.getActiveMemories()
-        assertEquals(1, remainingMemories.size)
-        assertEquals(durableMemoryId, remainingMemories.single().id)
-
-        // Verify private non-triage traces were wiped while pre-private trace and background TRIAGE trace survived
-        val remainingTraces = fakeDao.tracesSnapshot()
-        assertEquals(2, remainingTraces.size)
-        assertTrue(remainingTraces.any { it.eventType == "SAVE_MEMORY" && it.decisionPayload == "id=$durableMemoryId" })
-        assertTrue(remainingTraces.any { it.subsystem == "TRIAGE" })
-        assertTrue(remainingTraces.none { it.subsystem == "PRIVACY" })
+    fun privateChatStaysInMemoryAndNeverUploadsOldTurns() = runTest {
+        fakeDao.insertConversationTurn(ConversationTurnEntity(sessionId = "old",
+            modality = TurnModality.TEXT, role = TurnRole.USER, text = "never upload"))
+        val sent = mutableListOf<JsonObject>()
+        val fake = object : JoanTransport {
+            override suspend fun request(op: String, body: JsonObject, id: String,
+                onEvent: (JsonObject) -> Unit): JsonObject {
+                sent.add(body)
+                return Json.parseToJsonElement("""{"text":"private reply","temporary":true}""").jsonObject
+            }
+        }
+        val chat = TextChatOrchestrator(fakeDao, settingsStore, fake, toolExecutor)
+        toolExecutor.onPrivateModeChanged = { _, _ -> chat.resetPrivate() }
+        chat.sendUserMessage("Enter private mode")
+        chat.sendUserMessage("sandbox phrase")
+        assertEquals(1, sent.size)
+        assertEquals(JsonPrimitive(true), sent.single()["private"])
+        assertFalse(sent.toString().contains("never upload"))
+        assertEquals(listOf("sandbox phrase", "private reply"), chat.timeline.first().map { it.text })
+        assertFalse(fakeDao.turnsSnapshot().toString().contains("sandbox phrase"))
+        assertTrue(chat.sendUserMessage("Exit private mode").exitedPrivateMode)
+        assertTrue(chat.timeline.first().isEmpty())
+        assertEquals(listOf("never upload"), fakeDao.turnsSnapshot().map { it.text })
     }
 
     @Test
@@ -627,111 +425,32 @@ class PrivateModeTest {
     }
 
     @Test
-    fun `text chat orchestrator exposes active memory_ids and autonomously edits and deletes rules`() = runTest {
-        val ruleId = fakeDao.insertMemory(
-            MemoryEntity(
-                category = MemoryCategory.STANDING_DIRECTIVE,
-                content = "Hold automated calendar digests in summary.",
-                sourceSummary = "Seeded rule"
-            )
-        )
-
-        // Turn 1: User asks to refine the rule -> Agent calls update_memory on ruleId
-        server.enqueue(
-            MockResponse().setResponseCode(200).setBody(
-                """
-                {
-                  "id": "inter_edit_1",
-                  "status": "completed",
-                  "output": [
-                    {
-                      "type": "function_call",
-                      "id": "fc_call_upd_1",
-                      "call_id": "call_upd_1",
-                      "name": "update_memory",
-                      "arguments": "{\"rationale\":\"Editing existing rule #$ruleId in place rather than creating a second rule.\",\"memory_id\":$ruleId,\"category\":\"STANDING_DIRECTIVE\",\"updated_memory_statement\":\"Hold automated calendar digests from Workspace Calendar only in summary.\"}"
-                    }
-                  ]
-                }
-                """.trimIndent()
-            )
-        )
-        server.enqueue(
-            MockResponse().setResponseCode(200).setBody(
-                """
-                {
-                  "id": "inter_edit_2",
-                  "status": "completed",
-                  "output": [
-                    {
-                      "type": "message",
-                      "role": "assistant",
-                      "content": [{"type": "output_text", "text": "Updated rule #$ruleId so it only applies to Workspace Calendar."}]
-                    }
-                  ]
-                }
-                """.trimIndent()
-            )
-        )
-
-        val editTurn = orchestrator.sendUserMessage("Narrow that calendar digest rule to Workspace Calendar only")
-        assertTrue(editTurn.replyText.contains("#$ruleId"))
-
-        val firstReqJson = kotlinx.serialization.json.Json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
-        val sysInstr = firstReqJson["instructions"]!!.jsonPrimitive.content
-        assertTrue(sysInstr.contains("[memory_id=$ruleId | category=STANDING_DIRECTIVE]"))
-        server.takeRequest() // consume tool-followup request
-
-        assertEquals(1, fakeDao.getActiveMemories().size)
-        assertEquals(
-            "Hold automated calendar digests from Workspace Calendar only in summary.",
-            fakeDao.getActiveMemories().single().content
-        )
-
-        // Turn 2: User asks to delete the rule -> Agent calls delete_memory on ruleId
-        server.enqueue(
-            MockResponse().setResponseCode(200).setBody(
-                """
-                {
-                  "id": "inter_del_1",
-                  "status": "completed",
-                  "output": [
-                    {
-                      "type": "function_call",
-                      "id": "fc_call_del_1",
-                      "call_id": "call_del_1",
-                      "name": "delete_memory",
-                      "arguments": "{\"rationale\":\"User asked to delete rule #$ruleId.\",\"memory_id\":$ruleId}"
-                    }
-                  ]
-                }
-                """.trimIndent()
-            )
-        )
-        server.enqueue(
-            MockResponse().setResponseCode(200).setBody(
-                """
-                {
-                  "id": "inter_del_2",
-                  "status": "completed",
-                  "output": [
-                    {
-                      "type": "message",
-                      "role": "assistant",
-                      "content": [{"type": "output_text", "text": "Deleted rule #$ruleId."}]
-                    }
-                  ]
-                }
-                """.trimIndent()
-            )
-        )
-
-        val delTurn = orchestrator.sendUserMessage("Delete that calendar rule")
-        assertTrue(delTurn.replyText.contains("Deleted rule #$ruleId"))
-        assertTrue(fakeDao.getActiveMemories().isEmpty())
+    fun sharedHistoryUsesCursorAndDoesNotPersistRevealingReviews() = runTest {
+        val sent = mutableListOf<JsonObject>()
+        val fake = object : JoanTransport {
+            override suspend fun request(op: String, body: JsonObject, id: String,
+                onEvent: (JsonObject) -> Unit): JsonObject {
+                sent.add(body)
+                return Json.parseToJsonElement(when (op) {
+                    "history" -> """{"turns":[{"id":42,"source":"home","role":"user","text":"drive"}],"cursor":42}"""
+                    else -> """{"text":"private notification","temporary":true}"""
+                }).jsonObject
+            }
+        }
+        val chat = TextChatOrchestrator(fakeDao, settingsStore, fake, toolExecutor)
+        chat.refresh()
+        chat.refresh()
+        assertEquals(JsonPrimitive(42L), sent.last()["after"])
+        assertEquals("home", chat.timeline.first().single().sessionId)
+        chat.sendUserMessage("What did I miss?")
+        assertEquals("private notification", chat.timeline.first().last().text)
+        chat.clearTemporary()
+        assertEquals("drive", chat.timeline.first().single().text)
+        assertTrue(fakeDao.turnsSnapshot().isEmpty())
+        assertTrue(fakeDao.tracesSnapshot().isEmpty())
     }
 
-    private class InMemorySharedPreferences : SharedPreferences {
+    internal class InMemorySharedPreferences : SharedPreferences {
         private val map = LinkedHashMap<String, Any?>()
 
         override fun getAll(): MutableMap<String, *> = HashMap(map)
@@ -775,7 +494,7 @@ class PrivateModeTest {
         }
     }
 
-    private class InMemoryAgentDao : AgentDao {
+    internal class InMemoryAgentDao : AgentDao {
         private var nextMemoryId = 1L
         private var nextTurnId = 1L
         private var nextTraceId = 1L
@@ -860,6 +579,17 @@ class PrivateModeTest {
         override suspend fun getNotificationById(id: Long): NotificationRecordEntity? =
             notifications.firstOrNull { it.id == id }
 
+        override fun observeNotification(id: Long) = MutableStateFlow(notifications.filter { it.id == id })
+
+        override fun observeNotificationHistory(before: Long, query: String, limit: Int) =
+            MutableStateFlow(notifications.filter { record ->
+                record.postedAt < before && record.tier != TriageTier.SPAM &&
+                    listOf(record.sender, record.title, record.body, record.appName).any {
+                        it.contains(query, ignoreCase = true)
+                    }
+            }.sortedWith(compareByDescending<NotificationRecordEntity> { it.postedAt }.thenByDescending { it.id })
+                .take(limit))
+
         override suspend fun getLatestNotificationForKey(key: String): NotificationRecordEntity? =
             notifications.filter { it.sbnKey == key }
                 .maxWithOrNull(compareBy<NotificationRecordEntity> { it.postedAt }.thenBy { it.id })
@@ -874,6 +604,8 @@ class PrivateModeTest {
             it.packageName == packageName && (it.tier == TriageTier.URGENT || it.tier == TriageTier.PASSTHROUGH_ERROR) &&
                 (!it.clearedFromDigest || (includeClearedAfter != null && it.postedAt > includeClearedAfter))
         }.sortedWith(compareByDescending<NotificationRecordEntity> { it.postedAt }.thenByDescending { it.id })
+
+        override fun observeActiveAlerts(): Flow<List<NotificationRecordEntity>> = MutableStateFlow(emptyList())
 
         override fun observeActiveDigestItems(): Flow<List<NotificationRecordEntity>> =
             MutableStateFlow(emptyList())

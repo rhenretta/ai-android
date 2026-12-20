@@ -2,6 +2,7 @@ package com.personal.pixelagent.ui
 
 import android.Manifest
 import android.app.Application
+import android.app.KeyguardManager
 import android.content.pm.PackageManager
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
@@ -19,13 +20,24 @@ import com.personal.pixelagent.data.local.TurnModality
 import com.personal.pixelagent.data.local.UndoActionType
 import com.personal.pixelagent.data.settings.AgentSettingsSnapshot
 import com.personal.pixelagent.gatekeeper.GatekeeperNotificationListener
-import com.personal.pixelagent.network.OpenAiResponsesClient
+import com.personal.pixelagent.gatekeeper.InboxUpdate
+import com.personal.pixelagent.network.DeviceLockedException
 import com.personal.pixelagent.voice.LiveVoiceForegroundService
 import com.personal.pixelagent.voice.LiveVoiceSessionState
 import com.personal.pixelagent.widget.AgentVoiceWidgetProvider
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -38,7 +50,6 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
-import java.util.Calendar
 import java.util.UUID
 
 data class PermissionReadinessState(
@@ -57,9 +68,9 @@ data class PermissionReadinessState(
 
 private data class TransientUiFlags(
     val isSendingText: Boolean = false,
-    val isValidatingKey: Boolean = false,
+    val isPairing: Boolean = false,
     val bannerError: String? = null,
-    val ephemeralPrivateNotice: String? = null
+    val notice: String? = null
 )
 
 data class MainUiState(
@@ -67,18 +78,21 @@ data class MainUiState(
     val permissions: PermissionReadinessState,
     val digestItems: List<NotificationRecordEntity>,
     val spamRecords: List<NotificationRecordEntity>,
-    val spamCountToday: Int,
+    val alerts: List<NotificationRecordEntity>,
+    val connection: String,
     val timeline: List<ConversationTurnEntity>,
     val activeMemories: List<MemoryEntity>,
     val recentTraces: List<TraceLogEntity>,
     val voiceSession: LiveVoiceSessionState,
     val isSendingText: Boolean,
-    val isValidatingKey: Boolean,
+    val isPairing: Boolean,
     val bannerError: String?,
-    val ephemeralPrivateNotice: String?
+    val notice: String?
 ) {
     val showSetupCard: Boolean
-        get() = !settings.hasApiKey || !permissions.coreGatekeeperReady
+        get() = !settings.isPaired || !permissions.coreGatekeeperReady
+    val connected: Boolean
+        get() = settings.isPaired && connection == "Connected"
 }
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -86,30 +100,78 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val app: PixelAgentApp = application as PixelAgentApp
     private val container = app.container
     private val dao = container.database.agentDao()
+    internal val picks = container.picks
 
     private val permissionsFlow = MutableStateFlow(readPermissionsSnapshot())
     private val transientFlags = MutableStateFlow(TransientUiFlags())
     private var ephemeralNoticeJob: Job? = null
+    private var pairingJob: Job? = null
 
-    private val startOfTodayMillis: Long = Calendar.getInstance().apply {
-        set(Calendar.HOUR_OF_DAY, 0)
-        set(Calendar.MINUTE, 0)
-        set(Calendar.SECOND, 0)
-        set(Calendar.MILLISECOND, 0)
-    }.timeInMillis
+    private val _draft = MutableStateFlow("")
+    val draft: StateFlow<String> = _draft
+    fun editDraft(text: String) { _draft.value = text }
+
+    fun notification(id: Long): Flow<List<NotificationRecordEntity>> = dao.observeNotification(id)
+
+    fun history(before: Long, query: String, limit: Int) =
+        dao.observeNotificationHistory(before, query.trim(), limit)
+
+    private val _dismissed = MutableSharedFlow<NotificationRecordEntity>()
+    val dismissed = _dismissed.asSharedFlow()
+
+    // Removing the row disposes its composition. Finish the update and deliver
+    // Undo in the view model even if the originating row is already gone.
+    suspend fun dismissNotification(record: NotificationRecordEntity): Boolean =
+        viewModelScope.async { setDismissed(record, true) }.await()
+
+    fun undoDismissal(record: NotificationRecordEntity) {
+        viewModelScope.launch { setDismissed(record, false) }
+    }
+
+    private suspend fun setDismissed(record: NotificationRecordEntity, dismissed: Boolean): Boolean {
+        val result = try {
+            withContext(Dispatchers.IO) {
+                container.triageEngine.setInboxDismissed(record, dismissed)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            showNotice(if (dismissed) "Couldn’t dismiss this notification." else "Couldn’t restore this notification.")
+            return false
+        }
+        if (result == InboxUpdate.STALE) {
+            showNotice("This notification has already changed.")
+            return false
+        }
+        if (result == InboxUpdate.REFRESH_FAILED) {
+            showNotice("Updated in Joan. Android’s notification shade may be out of date.")
+        }
+        if (dismissed) _dismissed.emit(record)
+        return true
+    }
+
+    init {
+        // The voice overlay can exit Private Mode while this activity is stopped.
+        viewModelScope.launch {
+            container.settingsStore.state.map { it.privateModeActive }.distinctUntilChanged().drop(1).collect {
+                _draft.value = ""
+                transientFlags.update { it.copy(bannerError = null) }
+            }
+        }
+    }
 
     private val coreDataFlow = combine(
         container.settingsStore.state,
         permissionsFlow,
         dao.observeActiveDigestItems(),
         dao.observeSpamRecords(),
-        dao.observeSpamCountSince(startOfTodayMillis)
-    ) { settings, perms, digest, spamList, spamToday ->
-        CoreSlice(settings, perms, digest, spamList, spamToday)
+        dao.observeActiveAlerts()
+    ) { settings, perms, digest, spamList, alerts ->
+        CoreSlice(settings, perms, digest, spamList, alerts)
     }
 
     private val streamDataFlow = combine(
-        dao.observeConversationTimeline(),
+        container.chatOrchestrator.timeline,
         dao.observeActiveMemories(),
         dao.observeRecentTraces(),
         LiveVoiceForegroundService.sessionState,
@@ -120,22 +182,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val uiState: StateFlow<MainUiState> = combine(
         coreDataFlow,
-        streamDataFlow
-    ) { core, stream ->
+        streamDataFlow,
+        container.joan.status
+    ) { core, stream, status ->
         MainUiState(
             settings = core.settings,
             permissions = core.perms,
             digestItems = core.digest,
             spamRecords = core.spamList,
-            spamCountToday = core.spamToday,
+            alerts = core.alerts,
+            connection = status,
             timeline = stream.timeline,
             activeMemories = stream.memories,
             recentTraces = stream.traces,
             voiceSession = stream.voice,
             isSendingText = stream.flags.isSendingText,
-            isValidatingKey = stream.flags.isValidatingKey,
+            isPairing = stream.flags.isPairing,
             bannerError = stream.flags.bannerError ?: core.settings.lastDegradedError,
-            ephemeralPrivateNotice = stream.flags.ephemeralPrivateNotice
+            notice = stream.flags.notice
         )
     }.stateIn(
         scope = viewModelScope,
@@ -145,15 +209,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             permissions = permissionsFlow.value,
             digestItems = emptyList(),
             spamRecords = emptyList(),
-            spamCountToday = 0,
+            alerts = emptyList(),
+            connection = container.joan.status.value,
             timeline = emptyList(),
             activeMemories = emptyList(),
             recentTraces = emptyList(),
             voiceSession = LiveVoiceForegroundService.sessionState.value,
             isSendingText = false,
-            isValidatingKey = false,
+            isPairing = false,
             bannerError = container.settingsStore.state.value.lastDegradedError,
-            ephemeralPrivateNotice = null
+            notice = null
         )
     )
 
@@ -179,80 +244,101 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun validateAndSaveApiKey(rawKey: String, onSuccess: () -> Unit = {}) {
-        val candidate = rawKey.trim()
-        if (candidate.isEmpty()) {
-            transientFlags.update { it.copy(bannerError = "Clipboard or input did not contain an OpenAI API key.") }
-            return
-        }
-
-        viewModelScope.launch {
-            transientFlags.update { it.copy(isValidatingKey = true, bannerError = null) }
-            try {
-                val probeClient = OpenAiResponsesClient(
-                    httpClient = container.httpClient,
-                    apiKeyProvider = { candidate }
-                )
-                probeClient.validateCredentials(container.settingsStore.getTriageModel())
-
-                container.settingsStore.saveApiKey(candidate)
-                val activeDigest = dao.getActiveDigestItems()
-                container.channelsManager.refreshLiveSummaryNotification(
-                    activeDigestItems = activeDigest,
-                    gatekeeperEnabled = container.settingsStore.isGatekeeperEnabled(),
-                    degradedError = null
-                )
-                AgentVoiceWidgetProvider.requestRefresh(app)
-                transientFlags.update { it.copy(isValidatingKey = false, bannerError = null) }
-                onSuccess()
-            } catch (t: Throwable) {
-                container.traceLogger.logError(
-                    subsystem = "SETTINGS",
-                    eventType = "API_KEY_VALIDATION_FAILED",
-                    contextMessage = "OpenAI API key verification failed",
-                    throwable = t
-                )
-                transientFlags.update {
-                    it.copy(
-                        isValidatingKey = false,
-                        bannerError = "API key verification failed: ${t.message ?: t::class.java.simpleName}"
-                    )
-                }
+    suspend fun refreshChat() {
+        if (!container.settingsStore.isPaired) return
+        container.joan.ensureConnected()
+        try {
+            container.chatOrchestrator.refresh()
+        } catch (locked: DeviceLockedException) {
+            throw locked
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (container.joan.status.value == "Connected") {
+                reportError(e.message ?: "Couldn’t refresh the conversation.")
             }
         }
     }
 
-    fun sendTextMessage(rawText: String) {
-        val trimmed = rawText.trim()
-        if (trimmed.isEmpty() || transientFlags.value.isSendingText) return
+    fun clearTemporary() {
+        container.chatOrchestrator.clearTemporary()
+    }
 
-        viewModelScope.launch {
-            transientFlags.update { it.copy(isSendingText = true, bannerError = null) }
+    private fun reportError(message: String) = transientFlags.update { it.copy(bannerError = message) }
+
+    fun pair(payload: String) {
+        if (transientFlags.value.isPairing || container.settingsStore.isPaired) return
+        transientFlags.update { it.copy(isPairing = true, bannerError = null) }
+        pairingJob = viewModelScope.launch {
             try {
-                val result = container.chatOrchestrator.sendUserMessage(trimmed)
-                transientFlags.update { it.copy(isSendingText = false) }
-                if (result.exitedPrivateMode) {
-                    showEphemeralPrivateNotice("Exited Private Mode · On-device conversation deleted")
-                }
-            } catch (t: Throwable) {
-                transientFlags.update {
-                    it.copy(
-                        isSendingText = false,
-                        bannerError = t.message ?: "Failed to reach OpenAI."
-                    )
-                }
+                container.joan.pair(payload)
+                container.settingsStore.setLastDegradedError(null)
+                AgentVoiceWidgetProvider.requestRefresh(app)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                reportError(e.message ?: "Couldn’t pair. Check your internet connection and scan a fresh code.")
+            } finally {
+                transientFlags.update { it.copy(isPairing = false) }
             }
         }
+    }
+
+    fun cancelPairing() {
+        pairingJob?.cancel()
+    }
+
+    fun unpair() {
+        viewModelScope.launch {
+            try {
+                container.joan.unpair()
+                picks.reset()
+                _draft.value = ""
+                clearTemporary()
+                AgentVoiceWidgetProvider.requestRefresh(app)
+            } catch (e: Exception) {
+                reportError(e.message ?: "Couldn’t disconnect Joan.")
+            }
+        }
+    }
+
+    fun sendDraft(): Boolean {
+        val text = draft.value.trim()
+        if (text.isEmpty() || transientFlags.value.isSendingText || !uiState.value.connected) return false
+        _draft.value = ""
+        val wasPrivate = container.settingsStore.isPrivateModeActive()
+        transientFlags.update { it.copy(isSendingText = true, bannerError = null) }
+        viewModelScope.launch {
+            try {
+                val result = container.chatOrchestrator.sendUserMessage(text)
+                if (result.exitedPrivateMode) showNotice("Private conversation cleared")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (wasPrivate == container.settingsStore.isPrivateModeActive()) _draft.compareAndSet("", text)
+                if (e !is DeviceLockedException) reportError(e.message ?: "Joan hasn’t confirmed this message.")
+            } finally {
+                transientFlags.update { it.copy(isSendingText = false) }
+                if (wasPrivate != container.settingsStore.isPrivateModeActive()) _draft.value = ""
+            }
+        }
+        return true
     }
 
     fun togglePrivateMode() {
+        if (transientFlags.value.isSendingText || LiveVoiceForegroundService.sessionState.value.isActive) {
+            reportError("Finish the current conversation turn first.")
+            return
+        }
+        _draft.value = ""
+        clearTemporary()
         viewModelScope.launch {
             if (container.settingsStore.isPrivateModeActive()) {
                 container.toolExecutor.exitPrivateModeAndPurge()
-                showEphemeralPrivateNotice("Exited Private Mode · On-device conversation deleted")
+                showNotice("Private conversation cleared")
             } else {
                 ephemeralNoticeJob?.cancel()
-                transientFlags.update { it.copy(ephemeralPrivateNotice = null) }
+                transientFlags.update { it.copy(notice = null) }
                 container.toolExecutor.enterPrivateMode(
                     rationale = "User enabled Private Mode from workspace controls.",
                     sessionId = UUID.randomUUID().toString(),
@@ -263,20 +349,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun exitPrivateModeAndWipe() {
-        viewModelScope.launch {
-            container.toolExecutor.exitPrivateModeAndPurge()
-            showEphemeralPrivateNotice("Exited Private Mode · On-device conversation deleted")
+    private fun showNotice(message: String) {
+        ephemeralNoticeJob?.cancel()
+        ephemeralNoticeJob = viewModelScope.launch {
+            transientFlags.update { it.copy(notice = message) }
+            delay(4_500L)
+            transientFlags.update { it.copy(notice = null) }
         }
     }
 
-    private fun showEphemeralPrivateNotice(message: String) {
-        ephemeralNoticeJob?.cancel()
-        ephemeralNoticeJob = viewModelScope.launch {
-            transientFlags.update { it.copy(ephemeralPrivateNotice = message) }
-            delay(4_500L)
-            transientFlags.update { it.copy(ephemeralPrivateNotice = null) }
+    internal fun draftQuestion(pick: Pick): Boolean {
+        if (container.settingsStore.isPrivateModeActive() || !container.settingsStore.isPaired) return false
+        if (_draft.value.isNotBlank()) {
+            showNotice("Finish your current draft before asking about this article.")
+            return false
         }
+        _draft.value = "What should I take away from this article you recommended? “${pick.title}” (${pick.source})\n${pick.url}"
+        return true
     }
 
     fun toggleGatekeeper() {
@@ -290,36 +379,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 degradedError = container.settingsStore.state.value.lastDegradedError
             )
             AgentVoiceWidgetProvider.requestRefresh(app)
-        }
-    }
-
-    fun setTriageModel(modelId: String) {
-        viewModelScope.launch {
-            container.settingsStore.setTriageModel(modelId)
-            container.traceLogger.logDecision(
-                subsystem = "SETTINGS",
-                eventType = "TRIAGE_MODEL_CHANGED",
-                reasoningRationale = "User selected notification triage model in Controls sheet.",
-                decisionPayload = "triageModel=$modelId"
-            )
-        }
-    }
-
-    fun setTriageThinkingLevel(level: String) {
-        viewModelScope.launch {
-            try {
-                container.settingsStore.setTriageThinkingLevel(level)
-                container.traceLogger.logDecision(
-                    subsystem = "SETTINGS",
-                    eventType = "TRIAGE_THINKING_LEVEL_CHANGED",
-                    reasoningRationale = "User selected notification triage thinking level in Controls sheet.",
-                    decisionPayload = "thinkingLevel=$level"
-                )
-            } catch (t: Throwable) {
-                transientFlags.update {
-                    it.copy(bannerError = t.message ?: "Failed to update thinking level.")
-                }
-            }
         }
     }
 
@@ -339,21 +398,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             if (!opened) {
                 transientFlags.update {
-                    it.copy(bannerError = "Could not launch ${record.appName}; the notification intent is no longer active.")
+                    it.copy(bannerError = "Open ${record.appName} directly. This notification has expired.")
                 }
             }
         }
     }
 
-    fun teachFromNotification(
-        record: NotificationRecordEntity,
-        targetTier: TriageTier,
-        learnedRuleStatement: String
-    ) {
-        viewModelScope.launch {
-            val sessionId = UUID.randomUUID().toString()
-            val rationale = "User explicitly taught Triage Gatekeeper from inline notification card (${record.tier.name} -> ${targetTier.name})."
-            val reclassifyRes = container.toolExecutor.executeTool(
+    fun canReply(record: NotificationRecordEntity): Boolean {
+        val action = container.actionIntentCache.getByRecordId(record.id) ?: return false
+        return action.packageName == record.packageName && action.sbnKey == record.sbnKey &&
+            action.replyAction?.actionIntent != null && action.remoteInputs.orEmpty().any { it.allowFreeFormInput }
+    }
+
+    suspend fun sendConfirmedReply(record: NotificationRecordEntity, text: String) {
+        check(text.isNotBlank() && dao.getNotificationById(record.id) == record && canReply(record)) {
+            "This alert changed. Open the latest one to reply."
+        }
+        check(!app.getSystemService(KeyguardManager::class.java).isDeviceLocked) {
+            "Unlock your phone to reply."
+        }
+        container.actionIntentCache.sendQuickReplyOrThrow(app, record.id, text)
+        showNotice("Reply handed to ${record.appName}")
+    }
+
+    // Switching back to Today must not cancel a confirmed change midway through delivery.
+    suspend fun changeNotification(
+        record: NotificationRecordEntity, targetTier: TriageTier?, rule: String?, sessionId: String
+    ) = viewModelScope.async {
+        check(dao.getNotificationById(record.id) == record) { "The notification changed. Open it again." }
+        val rationale = "Changed from notification details."
+        val result = if (targetTier != null) {
+            container.toolExecutor.executeTool(
                 name = "reclassify_or_rescue_notification",
                 args = buildJsonObject {
                     put("rationale", JsonPrimitive(rationale))
@@ -363,33 +438,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 sessionId = sessionId,
                 modality = TurnModality.TEXT
             )
-            val err = reclassifyRes["error"]?.toString()?.trim('"')
-            if (!err.isNullOrBlank()) {
-                transientFlags.update { it.copy(bannerError = err) }
-                return@launch
-            }
-
-            if (learnedRuleStatement.isNotBlank()) {
-                val memRes = container.toolExecutor.executeTool(
-                    name = "remember_preference_or_fact",
-                    args = buildJsonObject {
-                        put("rationale", JsonPrimitive(rationale))
-                        put("category", JsonPrimitive(MemoryCategory.PREFERENCE.name))
-                        put("memory_statement", JsonPrimitive(learnedRuleStatement))
-                    },
-                    sessionId = sessionId,
-                    modality = TurnModality.TEXT
-                )
-                val memErr = memRes["error"]?.toString()?.trim('"')
-                if (!memErr.isNullOrBlank()) {
-                    transientFlags.update { it.copy(bannerError = memErr) }
-                }
-            }
+        } else {
+            require(!rule.isNullOrBlank())
+            container.toolExecutor.executeTool(
+                name = "remember_preference_or_fact",
+                args = buildJsonObject {
+                    put("rationale", JsonPrimitive(rationale))
+                    put("category", JsonPrimitive(MemoryCategory.PREFERENCE.name))
+                    put("memory_statement", JsonPrimitive(rule))
+                },
+                sessionId = sessionId,
+                modality = TurnModality.TEXT
+            )
         }
-    }
+        result["error"]?.jsonPrimitive?.content?.let { error(it) }
+        Unit
+    }.await()
 
-    fun clearDigest() {
-        val versions = uiState.value.digestItems.associate { it.id to it.postedAt }
+    fun clearDigest(versions: Map<Long, Long>) {
         viewModelScope.launch {
             container.triageEngine.clearDigestVersions(versions)
         }
@@ -461,27 +527,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun switchVoiceFromControls(voiceId: String) {
-        viewModelScope.launch {
-            try {
-                val verified = container.voicesClient.validateVoiceExistsOrThrow(voiceId)
-                val previous = container.settingsStore.setVoiceName(verified.id)
-                container.toolExecutor.onActiveVoiceSwitched?.invoke(verified.id)
-                AgentVoiceWidgetProvider.requestRefresh(app)
-                container.traceLogger.logDecision(
-                    subsystem = "VOICE_LIVE",
-                    eventType = "MANUAL_VOICE_SELECT",
-                    reasoningRationale = "User selected voice persona '${verified.id}' in Controls sheet.",
-                    decisionPayload = "$previous -> ${verified.id}"
-                )
-            } catch (t: Throwable) {
-                transientFlags.update {
-                    it.copy(bannerError = t.message ?: "Failed to switch voice.")
-                }
-            }
-        }
-    }
-
     fun undoActionReceipt(turn: ConversationTurnEntity) {
         if (turn.undone || turn.undoActionType == UndoActionType.NONE) return
         viewModelScope.launch {
@@ -517,19 +562,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             sourceSummary = prevSource
                         )
                     }
-                    UndoActionType.RESTORE_VOICE -> {
-                        val savedVoice = turn.undoPayload?.takeIf { it.isNotBlank() } ?: return@launch
-                        val prevVoice = container.voicesClient.validateVoiceExistsOrThrow(savedVoice).id
-                        container.settingsStore.setVoiceName(prevVoice)
-                        container.toolExecutor.onActiveVoiceSwitched?.invoke(prevVoice)
-                        AgentVoiceWidgetProvider.requestRefresh(app)
-                    }
+                    UndoActionType.RESTORE_VOICE -> return@launch
                     UndoActionType.RESTORE_NOTIFICATION_TIER -> {
                         val parts = turn.undoPayload?.split("|") ?: return@launch
                         if (parts.size == 2) {
                             val recordId = parts[0].toLongOrNull() ?: return@launch
                             val prevTier = runCatching { TriageTier.valueOf(parts[1]) }.getOrNull() ?: return@launch
                             val record = dao.getNotificationById(recordId) ?: return@launch
+                            check(record.postedAt <= turn.timestamp && !record.clearedFromDigest) {
+                                "That notification has changed. Check it before moving it again."
+                            }
                             dao.updateNotificationTier(recordId, prevTier, cleared = false)
                             when (prevTier) {
                                 TriageTier.URGENT, TriageTier.PASSTHROUGH_ERROR -> {
@@ -589,7 +631,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val perms: PermissionReadinessState,
         val digest: List<NotificationRecordEntity>,
         val spamList: List<NotificationRecordEntity>,
-        val spamToday: Int
+        val alerts: List<NotificationRecordEntity>
     )
 
     private data class StreamSlice(

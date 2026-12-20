@@ -15,7 +15,6 @@ import com.personal.pixelagent.data.settings.PrivateSessionBounds
 import com.personal.pixelagent.data.settings.SecureSettingsStore
 import com.personal.pixelagent.gatekeeper.ActionIntentCache
 import com.personal.pixelagent.gatekeeper.NotificationChannelsManager
-import com.personal.pixelagent.network.OpenAiVoiceCatalog
 import com.personal.pixelagent.observability.TraceLogger
 import com.personal.pixelagent.widget.AgentVoiceWidgetProvider
 import kotlinx.serialization.json.JsonArray
@@ -38,17 +37,10 @@ class AgentToolExecutor(
     private val dao: AgentDao,
     private val settingsStore: SecureSettingsStore,
     private val memoryRepository: MemoryRepository,
-    private val voicesClient: OpenAiVoiceCatalog,
-    private val contextEngine: CommunicationContextEngine,
     private val actionIntentCache: ActionIntentCache,
     private val channelsManager: NotificationChannelsManager,
     private val traceLogger: TraceLogger
 ) {
-    /** Optional callback registered by LiveVoiceForegroundService to hot-swap active voice mid-call. */
-    @Volatile
-    var onActiveVoiceSwitched: ((newVoiceName: String) -> Unit)? = null
-
-    /** Optional callback registered by LiveVoiceForegroundService to mirror & scrub Private Mode state live. */
     @Volatile
     var onPrivateModeChanged: ((enabled: Boolean, purgedBounds: PrivateSessionBounds?) -> Unit)? = null
 
@@ -78,10 +70,6 @@ class AgentToolExecutor(
                 "query_notifications" -> handleQueryNotifications(args)
                 "reclassify_or_rescue_notification" -> handleReclassifyNotification(args, sessionId, modality)
                 "clear_digest_summary" -> handleClearDigest(args, sessionId, modality)
-                "search_available_voices" -> handleSearchVoices(args)
-                "switch_agent_voice" -> handleSwitchVoice(args, sessionId, modality)
-                "lookup_contact_and_history" -> handleLookupContactHistory(args)
-                "send_notification_quick_reply" -> handleQuickReply(args, sessionId, modality)
                 "configure_gatekeeper_mode" -> handleConfigureGatekeeper(args, sessionId, modality)
                 else -> throw IllegalArgumentException("Unknown tool '$name'")
             }
@@ -89,7 +77,7 @@ class AgentToolExecutor(
             traceLogger.logError(
                 subsystem = "TOOLS",
                 eventType = "TOOL_ERROR_$name",
-                contextMessage = "Tool execution failed for $name with args=$args",
+                contextMessage = "Tool execution failed",
                 throwable = t
             )
             buildJsonObject {
@@ -122,7 +110,7 @@ class AgentToolExecutor(
                 put("start_turn_id", JsonPrimitive(bounds.startTurnId))
                 put(
                     "message",
-                    JsonPrimitive("Private Mode is now active. Pixel Agent will delete the local conversation, temporary memories, and session traces when you exit.")
+                    JsonPrimitive("Private Mode is now active. Joan will delete the local conversation, temporary memories, and session traces when you exit.")
                 )
             }
         } else {
@@ -186,9 +174,10 @@ class AgentToolExecutor(
     }
 
     suspend fun exitPrivateModeAndPurge(recordForCurrentTurn: Boolean = false): PrivateSessionBounds? {
-        val bounds = settingsStore.exitPrivateModeAndConsumeBounds()
+        val bounds = settingsStore.getPrivateSessionBounds()
         if (bounds != null) {
             purgePrivateBounds(bounds)
+            settingsStore.exitPrivateModeAndConsumeBounds()
             if (recordForCurrentTurn) {
                 lastExitedPrivateBounds = bounds
             }
@@ -249,6 +238,7 @@ class AgentToolExecutor(
             put("memory_id", JsonPrimitive(memoryId))
             put("category", JsonPrimitive(category.name))
             put("saved_statement", JsonPrimitive(content))
+            put("gatekeeper_enabled", JsonPrimitive(settingsStore.isGatekeeperEnabled()))
         }
     }
 
@@ -258,7 +248,7 @@ class AgentToolExecutor(
             ?.takeIf { it != "ALL" && it.isNotBlank() }
             ?.let { raw -> runCatching { MemoryCategory.valueOf(raw) }.getOrNull() }
 
-        val allActive = memoryRepository.listActiveMemories()
+        val allActive = memoryRepository.listActiveMemories().filter(com.personal.pixelagent.gatekeeper.ScreeningPolicy::isNotificationRule)
         val filtered = if (categoryFilter != null) {
             allActive.filter { it.category == categoryFilter }
         } else {
@@ -267,6 +257,7 @@ class AgentToolExecutor(
 
         return buildJsonObject {
             put("ok", JsonPrimitive(true))
+            put("gatekeeper_enabled", JsonPrimitive(settingsStore.isGatekeeperEnabled()))
             put("count", JsonPrimitive(filtered.size))
             put(
                 "memories",
@@ -374,7 +365,9 @@ class AgentToolExecutor(
         }
         val limit = (args["limit"]?.jsonPrimitive?.intOrNull ?: 15).coerceIn(1, 50)
 
-        val records = dao.searchNotifications(query, tierFilter, limit)
+        val records = if (query.isBlank() && tierFilter != TriageTier.SPAM) {
+            dao.getAllUnseenNotifications().filter { tierFilter == null || it.tier == tierFilter }.take(limit)
+        } else dao.searchNotifications(query, tierFilter, limit)
         return buildJsonObject {
             put("ok", JsonPrimitive(true))
             put("count", JsonPrimitive(records.size))
@@ -391,7 +384,6 @@ class AgentToolExecutor(
                                 put("title", JsonPrimitive(r.title))
                                 put("body", JsonPrimitive(r.body))
                                 put("posted_at_epoch_ms", JsonPrimitive(r.postedAt))
-                                put("reasoning_rationale", JsonPrimitive(r.reasoningRationale))
                             }
                         )
                     }
@@ -464,9 +456,9 @@ class AgentToolExecutor(
                 sessionId = sessionId,
                 modality = modality,
                 role = TurnRole.ACTION_RECEIPT,
-                text = "Moved '${existing.title}' to ${targetTier.name}",
+                text = "Notification moved",
                 receiptTitle = "Notification Moved to ${targetTier.name}",
-                receiptSubtitle = "${existing.appName}: ${existing.title}",
+                receiptSubtitle = existing.appName,
                 undoActionType = UndoActionType.RESTORE_NOTIFICATION_TIER,
                 undoPayload = "${existing.id}|${previousTier.name}"
             )
@@ -506,136 +498,6 @@ class AgentToolExecutor(
             )
         )
         return buildJsonObject { put("ok", JsonPrimitive(true)) }
-    }
-
-    private fun handleSearchVoices(args: JsonObject): JsonObject {
-        val gender = args.optString("gender")
-        val pitch = args.optString("pitch")
-        val search = args.optString("search")
-
-        val voices = voicesClient.listVoices(
-            gender = gender,
-            pitch = pitch,
-            searchQuery = search
-        )
-
-        return buildJsonObject {
-            put("ok", JsonPrimitive(true))
-            put("current_voice", JsonPrimitive(settingsStore.getVoiceName()))
-            put("count", JsonPrimitive(voices.size))
-            put(
-                "voices",
-                buildJsonArray {
-                    for (v in voices) {
-                        add(
-                            buildJsonObject {
-                                put("id", JsonPrimitive(v.id))
-                                put("display_name", JsonPrimitive(v.label))
-                                put("gender", JsonPrimitive(v.gender))
-                                put("pitch", JsonPrimitive(v.pitch))
-                                put("persona", JsonPrimitive(v.persona))
-                            }
-                        )
-                    }
-                }
-            )
-        }
-    }
-
-    private suspend fun handleSwitchVoice(
-        args: JsonObject,
-        sessionId: String,
-        modality: TurnModality
-    ): JsonObject {
-        val rationale = args.requireString("rationale")
-        val requestedVoiceId = args.requireString("voice_id")
-
-        val verifiedVoice = voicesClient.validateVoiceExistsOrThrow(requestedVoiceId)
-        val previousVoice = settingsStore.setVoiceName(verifiedVoice.id)
-        val descriptor = "${verifiedVoice.gender} · ${verifiedVoice.persona}"
-
-        traceLogger.logDecision(
-            subsystem = "VOICE_LIVE",
-            eventType = "SWITCH_VOICE",
-            reasoningRationale = rationale,
-            decisionPayload = "$previousVoice -> ${verifiedVoice.id} ($descriptor)"
-        )
-
-        dao.insertConversationTurn(
-            ConversationTurnEntity(
-                sessionId = sessionId,
-                modality = modality,
-                role = TurnRole.ACTION_RECEIPT,
-                text = "Switched voice to ${verifiedVoice.label}",
-                receiptTitle = "Voice Switched to ${verifiedVoice.label}",
-                receiptSubtitle = descriptor,
-                undoActionType = UndoActionType.RESTORE_VOICE,
-                undoPayload = previousVoice
-            )
-        )
-
-        // Hot-swap active Live Voice WebSocket session if currently speaking/listening
-        onActiveVoiceSwitched?.invoke(verifiedVoice.id)
-
-        return buildJsonObject {
-            put("ok", JsonPrimitive(true))
-            put("previous_voice", JsonPrimitive(previousVoice))
-            put("active_voice", JsonPrimitive(verifiedVoice.id))
-            put("description", JsonPrimitive(descriptor))
-        }
-    }
-
-    private suspend fun handleLookupContactHistory(args: JsonObject): JsonObject {
-        val query = args.requireString("person_or_handle")
-        val packageName = args.optString("package_name") ?: "com.google.android.apps.messaging"
-        val dossier = contextEngine.buildDossier(
-            packageName = packageName,
-            senderRaw = query,
-            titleRaw = query,
-            shortcutId = null
-        )
-        return buildJsonObject {
-            put("ok", JsonPrimitive(true))
-            put("dossier", JsonPrimitive(dossier.formatForPrompt()))
-        }
-    }
-
-    private suspend fun handleQuickReply(
-        args: JsonObject,
-        sessionId: String,
-        modality: TurnModality
-    ): JsonObject {
-        val rationale = args.requireString("rationale")
-        val notificationId = args["notification_id"]?.jsonPrimitive?.longOrNull
-            ?: throw IllegalArgumentException("notification_id is required.")
-        val replyText = args.requireString("reply_text")
-
-        actionIntentCache.sendQuickReplyOrThrow(appContext, notificationId, replyText)
-        val record = dao.getNotificationById(notificationId)
-
-        traceLogger.logDecision(
-            subsystem = "TOOLS",
-            eventType = "QUICK_REPLY_SENT",
-            reasoningRationale = rationale,
-            decisionPayload = "id=$notificationId to=${record?.sender} text=$replyText"
-        )
-
-        dao.insertConversationTurn(
-            ConversationTurnEntity(
-                sessionId = sessionId,
-                modality = modality,
-                role = TurnRole.ACTION_RECEIPT,
-                text = "Replied: $replyText",
-                receiptTitle = "Reply Sent via ${record?.appName ?: "Notification"}",
-                receiptSubtitle = "\"$replyText\""
-            )
-        )
-
-        return buildJsonObject {
-            put("ok", JsonPrimitive(true))
-            put("notification_id", JsonPrimitive(notificationId))
-            put("sent_text", JsonPrimitive(replyText))
-        }
     }
 
     private suspend fun handleConfigureGatekeeper(
@@ -709,7 +571,7 @@ class AgentToolExecutor(
 
         val rationaleProp = buildJsonObject {
             put("type", JsonPrimitive("string"))
-            put("description", JsonPrimitive("Pre-decision epistemic reasoning explaining why this tool action is appropriate."))
+            put("description", JsonPrimitive("A brief user-facing description of the requested phone action."))
         }
 
         val categoryEnumProp = buildJsonObject {
@@ -729,7 +591,7 @@ class AgentToolExecutor(
             add(
                 decl(
                     name = "list_memories",
-                    description = "Lists all currently active rules, standing directives, relationships, preferences, and expectations with their exact numeric memory_id. Call this before editing or deleting rules if you want to verify current memory_id values.",
+                    description = "Lists active notification rules with their exact numeric memory_id. Call this before editing or deleting rules if you want to verify current memory_id values.",
                     properties = buildJsonObject {
                         put(
                             "category",
@@ -822,7 +684,7 @@ class AgentToolExecutor(
             add(
                 decl(
                     name = "query_notifications",
-                    description = "Searches recent URGENT, SUMMARY, or SPAM notifications and returns their contents plus the AI's stored reasoning_rationale.",
+                    description = "Searches recent URGENT, SUMMARY, or SPAM notifications and returns their contents. With no search or tier, returns unseen alerts and held items.",
                     properties = buildJsonObject {
                         put("search_query", buildJsonObject { put("type", JsonPrimitive("string")) })
                         put(
@@ -885,45 +747,8 @@ class AgentToolExecutor(
 
             add(
                 decl(
-                    name = "search_available_voices",
-                    description = "Lists built-in OpenAI Realtime voices and filters by perceived gender, pitch, or tone. Use it before calling switch_agent_voice.",
-                    properties = buildJsonObject {
-                        put("gender", buildJsonObject { put("type", JsonPrimitive("string")); put("description", JsonPrimitive("female, male, or neutral")) })
-                        put("pitch", buildJsonObject { put("type", JsonPrimitive("string")); put("description", JsonPrimitive("low, medium, or high")) })
-                        put("search", buildJsonObject { put("type", JsonPrimitive("string")); put("description", JsonPrimitive("Voice ID or a tone such as warm, clear, or gentle")) })
-                    },
-                    required = emptyList()
-                )
-            )
-
-            add(
-                decl(
-                    name = "switch_agent_voice",
-                    description = "Reconfigures the assistant's spoken voice to a verified voice_id from search_available_voices and hot-swaps any active Live Voice session immediately.",
-                    properties = buildJsonObject {
-                        put("rationale", rationaleProp)
-                        put("voice_id", buildJsonObject { put("type", JsonPrimitive("string")); put("description", JsonPrimitive("Exact voice ID returned by search_available_voices, such as marin or cedar.")) })
-                    },
-                    required = listOf("rationale", "voice_id")
-                )
-            )
-
-            add(
-                decl(
-                    name = "lookup_contact_and_history",
-                    description = "Looks up a contact's relationship details, recent SMS sent/received history, recent phone calls, nearby calendar events, and observed in-app chat threads.",
-                    properties = buildJsonObject {
-                        put("person_or_handle", buildJsonObject { put("type", JsonPrimitive("string")) })
-                        put("package_name", buildJsonObject { put("type", JsonPrimitive("string")) })
-                    },
-                    required = listOf("person_or_handle")
-                )
-            )
-
-            add(
-                decl(
                     name = "send_notification_quick_reply",
-                    description = "Sends a direct reply to a chat notification using its cached Android RemoteInput action.",
+                    description = "Proposes a reply to the user for confirmation on the phone. A dispatch does not confirm delivery.",
                     properties = buildJsonObject {
                         put("rationale", rationaleProp)
                         put("notification_id", buildJsonObject { put("type", JsonPrimitive("integer")) })
@@ -936,12 +761,12 @@ class AgentToolExecutor(
             add(
                 decl(
                     name = "configure_gatekeeper_mode",
-                    description = "Enables or pauses Pixel Agent notification triage. Android settings control Do Not Disturb schedules and exceptions.",
+                    description = "Enables or pauses Joan notification triage. Android settings control Do Not Disturb schedules and exceptions.",
                     properties = buildJsonObject {
                         put("rationale", rationaleProp)
                         put("gatekeeper_enabled", buildJsonObject { put("type", JsonPrimitive("boolean")) })
                     },
-                    required = listOf("rationale")
+                    required = listOf("rationale", "gatekeeper_enabled")
                 )
             )
 

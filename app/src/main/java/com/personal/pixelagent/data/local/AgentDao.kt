@@ -113,6 +113,20 @@ interface AgentDao {
     @Query("SELECT * FROM notification_records WHERE id = :id LIMIT 1")
     suspend fun getNotificationById(id: Long): NotificationRecordEntity?
 
+    @Query("SELECT * FROM notification_records WHERE id = :id")
+    fun observeNotification(id: Long): Flow<List<NotificationRecordEntity>>
+
+    // History includes previously reviewed rows. The Spam screen owns blocked items.
+    @Query("""
+        SELECT * FROM notification_records
+        WHERE postedAt < :before AND tier != 'SPAM'
+          AND (:query = '' OR instr(lower(sender), lower(:query)) > 0
+               OR instr(lower(title), lower(:query)) > 0 OR instr(lower(body), lower(:query)) > 0
+               OR instr(lower(appName), lower(:query)) > 0)
+        ORDER BY postedAt DESC, id DESC LIMIT :limit
+    """)
+    fun observeNotificationHistory(before: Long, query: String, limit: Int): Flow<List<NotificationRecordEntity>>
+
     @Query("SELECT * FROM notification_records WHERE sbnKey = :key ORDER BY postedAt DESC, id DESC LIMIT 1")
     suspend fun getLatestNotificationForKey(key: String): NotificationRecordEntity?
 
@@ -138,7 +152,9 @@ interface AgentDao {
         val latest = getLatestNotificationForKey(record.sbnKey)
         if (latest != null && latest.postedAt > record.postedAt) return null
 
-        val previous = latest?.takeUnless { it.clearedFromDigest }
+        val previous = latest?.takeUnless {
+            it.clearedFromDigest || (record.latestMessageAt != null && record.latestMessageAt != it.latestMessageAt)
+        }
         val superseded = getOutstandingNotificationVersions(record.sbnKey).filter { it.id != previous?.id }
         val id = insertNotificationRecord(record.copy(id = previous?.id ?: 0))
         if (superseded.isNotEmpty()) markNotificationsSeen(superseded.map { it.id })
@@ -161,6 +177,14 @@ interface AgentDao {
         """
     )
     fun observeActiveDigestItems(): Flow<List<NotificationRecordEntity>>
+
+    @Query("""
+        SELECT * FROM notification_records
+        WHERE tier IN ('URGENT', 'PASSTHROUGH_ERROR') AND clearedFromDigest = 0
+          AND id = ($LATEST_NOTIFICATION_ID)
+        ORDER BY postedAt DESC, id DESC
+    """)
+    fun observeActiveAlerts(): Flow<List<NotificationRecordEntity>>
 
     @Query(
         """
@@ -219,6 +243,7 @@ interface AgentDao {
         """
         SELECT * FROM notification_records
         WHERE clearedFromDigest = 0
+          AND id = ($LATEST_NOTIFICATION_ID)
           AND tier IN ('URGENT', 'PASSTHROUGH_ERROR', 'SUMMARY')
         ORDER BY postedAt DESC
         LIMIT 100
@@ -231,6 +256,18 @@ interface AgentDao {
 
     @Query("UPDATE notification_records SET clearedFromDigest = 1 WHERE id = :id AND postedAt = :postedAt AND clearedFromDigest = 0")
     suspend fun markNotificationVersionSeen(id: Long, postedAt: Long): Int
+
+    // Both directions use the original, uncleared snapshot. Android may reuse a
+    // notification key, and an edit can even reuse the row id and timestamp.
+    @Transaction
+    suspend fun setInboxDismissed(shown: NotificationRecordEntity, dismissed: Boolean): Boolean {
+        if (shown.clearedFromDigest || shown.tier == TriageTier.SPAM) return false
+        val expected = if (dismissed) shown else shown.copy(clearedFromDigest = true)
+        if (getLatestNotificationForKey(shown.sbnKey) != expected) return false
+        if (dismissed) return markNotificationVersionSeen(shown.id, shown.postedAt) == 1
+        updateNotificationTier(shown.id, shown.tier, cleared = false)
+        return true
+    }
 
     @Query("UPDATE notification_records SET tier = :newTier, clearedFromDigest = :cleared WHERE id = :id")
     suspend fun updateNotificationTier(id: Long, newTier: TriageTier, cleared: Boolean = false)
@@ -302,7 +339,7 @@ interface AgentDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertConversationTurn(turn: ConversationTurnEntity): Long
 
-    @Query("SELECT * FROM conversation_turns ORDER BY timestamp ASC LIMIT 250")
+    @Query("SELECT * FROM (SELECT * FROM conversation_turns WHERE role = 'ACTION_RECEIPT' ORDER BY timestamp DESC LIMIT 150) ORDER BY timestamp ASC")
     fun observeConversationTimeline(): Flow<List<ConversationTurnEntity>>
 
     @Query("SELECT * FROM conversation_turns WHERE role IN ('USER', 'ASSISTANT') ORDER BY timestamp DESC LIMIT :limit")

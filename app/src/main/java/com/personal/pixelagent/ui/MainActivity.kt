@@ -1,179 +1,134 @@
 package com.personal.pixelagent.ui
 
 import android.Manifest
+import android.app.KeyguardManager
+import android.content.pm.PackageManager
 import android.content.Intent
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.ArrowUpward
-import androidx.compose.material.icons.outlined.AutoAwesome
-import androidx.compose.material.icons.outlined.CheckCircleOutline
-import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.ErrorOutline
-import androidx.compose.material.icons.outlined.GraphicEq
-import androidx.compose.material.icons.outlined.Mic
-import androidx.compose.material.icons.outlined.Psychology
-import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material.icons.outlined.VisibilityOff
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.IconButtonDefaults
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.personal.pixelagent.data.local.ConversationTurnEntity
-import com.personal.pixelagent.data.local.MemoryCategory
-import com.personal.pixelagent.data.local.NotificationRecordEntity
-import com.personal.pixelagent.data.local.TriageTier
-import com.personal.pixelagent.data.local.TurnModality
-import com.personal.pixelagent.data.local.TurnRole
-import com.personal.pixelagent.data.local.UndoActionType
-import com.personal.pixelagent.ui.components.HeldSummaryCard
-import com.personal.pixelagent.ui.components.MemorySheet
-import com.personal.pixelagent.ui.components.NotificationDigestSheet
-import com.personal.pixelagent.ui.components.OnboardingCard
-import com.personal.pixelagent.ui.components.SettingsTraceSheet
-import com.personal.pixelagent.ui.components.SpamVaultSheet
-import com.personal.pixelagent.ui.theme.PixelAgentTheme
-import kotlinx.coroutines.delay
+import com.personal.pixelagent.PixelAgentApp
+import com.personal.pixelagent.BuildConfig
+import com.personal.pixelagent.network.PAIR_CONFIRM
+import com.personal.pixelagent.data.local.*
+import com.personal.pixelagent.ui.components.*
+import com.personal.pixelagent.ui.theme.JoanTheme
+import com.personal.pixelagent.voice.JoanWakeService
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.collectLatest
 
 class MainActivity : ComponentActivity() {
-
-    private val viewModel: MainViewModel by viewModels()
-    private val focusKeyboardTrigger = mutableIntStateOf(0)
-    private val openDigestTrigger = mutableIntStateOf(0)
+    private val model: MainViewModel by viewModels()
+    private var focusKeyboard by mutableIntStateOf(0)
+    private var openDigest by mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        handleLaunchExtras(intent)
-
+        handleExtras(intent)
+        val foreground = ForegroundRefresh(this, model.picks::invalidateOnUnlock)
         setContent {
-            PixelAgentTheme {
-                val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-                val lifecycleOwner = LocalLifecycleOwner.current
-
-                DisposableEffect(lifecycleOwner) {
-                    val observer = LifecycleEventObserver { _, event ->
-                        if (event == Lifecycle.Event.ON_RESUME) {
-                            viewModel.refreshPermissions()
-                        }
+            JoanTheme {
+                val state by model.uiState.collectAsStateWithLifecycle()
+                val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+                    model.refreshPermissions()
+                }
+                val microphone = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+                    model.refreshPermissions()
+                    if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
+                        checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
+                        JoanWakeService.setEnabled(this, true)
                     }
-                    lifecycleOwner.lifecycle.addObserver(observer)
-                    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
                 }
-
-                val permissionLauncher = rememberLauncherForActivityResult(
-                    contract = ActivityResultContracts.RequestMultiplePermissions()
-                ) {
-                    viewModel.refreshPermissions()
+                LaunchedEffect(state.settings.isPaired) {
+                    if (state.settings.isPaired) foreground.poll(10_000) {
+                        model.picks.requestSync()
+                        model.refreshChat()
+                    }
                 }
-
-                WorkspaceScreen(
-                    uiState = uiState,
-                    focusKeyboardNonce = focusKeyboardTrigger.intValue,
-                    openDigestNonce = openDigestTrigger.intValue,
-                    onRequestNotificationPermission = {
-                        permissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+                DisposableEffect(state.settings.privateModeActive) {
+                    if (state.settings.privateModeActive) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    onDispose { window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
+                }
+                JoanScreen(
+                    state, model, foreground, focusKeyboard, openDigest,
+                    request = { permissions.launch(arrayOf(it)) },
+                    setWake = { enabled ->
+                        if (enabled && (!state.permissions.micGranted || !state.permissions.notificationsGranted)) {
+                            microphone.launch(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS))
+                        } else JoanWakeService.setEnabled(this, enabled)
                     },
-                    onRequestRuntimePermissions = {
-                        permissionLauncher.launch(
-                            arrayOf(
-                                Manifest.permission.RECORD_AUDIO,
-                                Manifest.permission.READ_CONTACTS,
-                                Manifest.permission.READ_SMS,
-                                Manifest.permission.READ_CALL_LOG,
-                                Manifest.permission.READ_CALENDAR
-                            )
-                        )
-                    },
-                    onValidateAndSaveKey = { viewModel.validateAndSaveApiKey(it) },
-                    onToggleGatekeeper = { viewModel.toggleGatekeeper() },
-                    onTogglePrivateMode = { viewModel.togglePrivateMode() },
-                    onExitPrivateMode = { viewModel.exitPrivateModeAndWipe() },
-                    onSetTriageModel = { viewModel.setTriageModel(it) },
-                    onSetTriageThinkingLevel = { viewModel.setTriageThinkingLevel(it) },
-                    onSelectVoice = { viewModel.switchVoiceFromControls(it) },
-                    onSendMessage = { viewModel.sendTextMessage(it) },
-                    onLaunchLiveVoice = {
-                        startActivity(Intent(this, VoiceOverlayActivity::class.java))
-                    },
-                    onOpenNotification = { viewModel.openNotificationItem(it) },
-                    onTeachNotification = { rec, tier, rule ->
-                        viewModel.teachFromNotification(rec, tier, rule)
-                    },
-                    onClearDigest = { viewModel.clearDigest() },
-                    onPurgeSpam = { viewModel.purgeAllSpam() },
-                    onCreateMemory = { cat, content -> viewModel.createMemoryFromUi(cat, content) },
-                    onUpdateMemory = { id, cat, content -> viewModel.updateMemoryFromUi(id, cat, content) },
-                    onDeleteMemory = { viewModel.deactivateMemory(it) },
-                    onUndoReceipt = { viewModel.undoActionReceipt(it) },
-                    onDismissError = { viewModel.dismissBannerError() }
+                    launchVoice = { startActivity(Intent(this, VoiceOverlayActivity::class.java)) }
                 )
+                ConfirmPhoneAction()
+            }
+        }
+    }
+
+    override fun onStop() {
+        if (!isChangingConfigurations) model.clearTemporary()
+        super.onStop()
+    }
+
+    // An authorized ADB installer may deliver a short-lived invitation to this
+    // debug build's private directory. The ordinary pin and phone challenge
+    // still apply. No exported intents, clipboard or shared storage carry it.
+    override fun onResume() {
+        super.onResume()
+        model.refreshPermissions()
+        if (BuildConfig.DEBUG && !getSystemService(KeyguardManager::class.java).isDeviceLocked) {
+            val file = noBackupFilesDir.resolve("joan-invitation.json")
+            if (file.isFile) {
+                val invite = runCatching { if (file.length() in 1L..2048L) file.readText() else "" }.getOrNull()
+                if (file.delete() && !invite.isNullOrBlank()) model.pair(invite)
             }
         }
     }
@@ -181,18 +136,17 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleLaunchExtras(intent)
+        handleExtras(intent)
     }
 
-    private fun handleLaunchExtras(intent: Intent?) {
-        if (intent == null) return
+    private fun handleExtras(intent: Intent) {
         if (intent.getBooleanExtra(EXTRA_FOCUS_KEYBOARD, false)) {
             intent.removeExtra(EXTRA_FOCUS_KEYBOARD)
-            focusKeyboardTrigger.intValue += 1
+            focusKeyboard++
         }
         if (intent.getBooleanExtra(EXTRA_OPEN_DIGEST, false)) {
             intent.removeExtra(EXTRA_OPEN_DIGEST)
-            openDigestTrigger.intValue += 1
+            openDigest++
         }
     }
 
@@ -202,753 +156,360 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+private enum class Sheet { SETTINGS, RULES }
+
 @Composable
-private fun WorkspaceScreen(
-    uiState: MainUiState,
-    focusKeyboardNonce: Int,
-    openDigestNonce: Int,
-    onRequestNotificationPermission: () -> Unit,
-    onRequestRuntimePermissions: () -> Unit,
-    onValidateAndSaveKey: (String) -> Unit,
-    onToggleGatekeeper: () -> Unit,
-    onTogglePrivateMode: () -> Unit,
-    onExitPrivateMode: () -> Unit,
-    onSetTriageModel: (String) -> Unit,
-    onSetTriageThinkingLevel: (String) -> Unit,
-    onSelectVoice: (String) -> Unit,
-    onSendMessage: (String) -> Unit,
-    onLaunchLiveVoice: () -> Unit,
-    onOpenNotification: (NotificationRecordEntity) -> Unit,
-    onTeachNotification: (NotificationRecordEntity, TriageTier, String) -> Unit,
-    onClearDigest: () -> Unit,
-    onPurgeSpam: () -> Unit,
-    onCreateMemory: (MemoryCategory, String) -> Unit,
-    onUpdateMemory: (Long, MemoryCategory, String) -> Unit,
-    onDeleteMemory: (Long) -> Unit,
-    onUndoReceipt: (ConversationTurnEntity) -> Unit,
-    onDismissError: () -> Unit
+private fun JoanScreen(
+    state: MainUiState, model: MainViewModel, foreground: ForegroundRefresh, focusKeyboard: Int, openDigest: Int,
+    request: (String) -> Unit, setWake: (Boolean) -> Unit, launchVoice: () -> Unit
 ) {
-    var draftText by rememberSaveable { mutableStateOf("") }
-    var showDigestSheet by rememberSaveable { mutableStateOf(false) }
-    var showMemorySheet by rememberSaveable { mutableStateOf(false) }
-    var showSpamSheet by rememberSaveable { mutableStateOf(false) }
-    var showControlsSheet by rememberSaveable { mutableStateOf(false) }
-
-    val focusRequester = remember { FocusRequester() }
-    val keyboardController = LocalSoftwareKeyboardController.current
-    val listState = rememberLazyListState()
-
-    LaunchedEffect(focusKeyboardNonce) {
-        if (focusKeyboardNonce > 0) {
-            delay(120)
-            runCatching {
-                focusRequester.requestFocus()
-                keyboardController?.show()
-            }
+    var page by rememberSaveable { mutableStateOf(Page.TODAY) }
+    var sheet by rememberSaveable { mutableStateOf<Sheet?>(null) }
+    var selected by rememberSaveable { mutableStateOf<Long?>(null) }
+    val draft by model.draft.collectAsStateWithLifecycle()
+    val focus = remember { FocusRequester() }
+    val ime = LocalSoftwareKeyboardController.current
+    val manager = LocalFocusManager.current
+    val day = rememberNotificationDay()
+    val todayList = rememberLazyListState()
+    val spamList = rememberLazyListState()
+    val heldList = rememberLazyListState()
+    val history = remember(page) { HistoryState() }
+    val canBrowse = state.settings.isPaired && !state.settings.privateModeActive
+    var beforePicks by rememberSaveable { mutableStateOf(Page.TODAY) }
+    val picksState = rememberSaveableStateHolder()
+    val undo = remember { SnackbarHostState() }
+    LaunchedEffect(model) {
+        model.dismissed.collectLatest { record ->
+            if (undo.showSnackbar(
+                    message = "Notification dismissed", actionLabel = "Undo",
+                    duration = SnackbarDuration.Short
+                ) == SnackbarResult.ActionPerformed
+            ) model.undoDismissal(record)
         }
     }
-
-    LaunchedEffect(openDigestNonce) {
-        if (openDigestNonce > 0) {
-            keyboardController?.hide()
-            showMemorySheet = false
-            showSpamSheet = false
-            showControlsSheet = false
-            showDigestSheet = true
-        }
+    fun navigate(next: Page, typing: Boolean = false) {
+        if (next == Page.FOR_YOU && page != Page.FOR_YOU) beforePicks = page
+        if (page == Page.CHAT && next != Page.CHAT) model.clearTemporary()
+        if (!typing) manager.clearFocus()
+        selected = null
+        sheet = null
+        page = next
     }
 
-    LaunchedEffect(uiState.timeline.size, uiState.isSendingText, uiState.showSetupCard) {
-        val chatItems = uiState.timeline.size + (if (uiState.isSendingText) 1 else 0)
-        if (chatItems > 0) {
-            val setupItems = if (uiState.showSetupCard) 1 else 0
-            listState.animateScrollToItem(setupItems + chatItems - 1)
+    LaunchedEffect(focusKeyboard) {
+        if (focusKeyboard > 0) {
+            navigate(Page.CHAT, typing = true)
+            focus.requestFocus()
+            ime?.show()
         }
     }
-
-    Surface(
-        modifier = Modifier.fillMaxSize(),
-        color = MaterialTheme.colorScheme.surface
+    LaunchedEffect(openDigest) {
+        if (openDigest > 0) {
+            navigate(Page.HELD)
+            heldList.scrollToItem(0)
+        }
+    }
+    LaunchedEffect(page, state.connected, state.timeline.lastOrNull()?.id) {
+        if (!state.connected || page != Page.CHAT) model.clearTemporary()
+    }
+    LaunchedEffect(canBrowse) {
+        if (!canBrowse) {
+            picksState.removeState(Page.FOR_YOU)
+            if (page == Page.FOR_YOU) navigate(Page.TODAY)
+        }
+    }
+    BackHandler(sheet == null && (selected != null || page != Page.TODAY)) {
+        navigate(when {
+            selected != null -> page
+            page == Page.FOR_YOU -> beforePicks
+            else -> Page.TODAY
+        })
+    }
+    JoanLayout(
+        status = if (state.isPairing || state.connection.startsWith(PAIR_CONFIRM)) "Pairing" else state.connection,
+        connected = state.connected, page = page, canBrowse = canBrowse,
+        controls = { manager.clearFocus(); sheet = Sheet.SETTINGS },
+        navigate = { next -> if (page != next || selected != null) navigate(next) }
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .imePadding()
-        ) {
-            // Minimal 56dp Top Header (Zero Bottom Bar Clutter)
-            WorkspaceHeader(
-                uiState = uiState,
-                onStatusPillClick = {
-                    when {
-                        uiState.voiceSession.isActive -> onLaunchLiveVoice()
-                        uiState.settings.privateModeActive -> onExitPrivateMode()
-                        else -> onToggleGatekeeper()
-                    }
-                },
-                onOpenMemories = { showMemorySheet = true },
-                onOpenControls = { showControlsSheet = true }
-            )
-
-            // Unmistakable Private Mode Active Banner + 1-Tap Exit & Wipe
-            AnimatedVisibility(visible = uiState.settings.privateModeActive) {
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = Color(0xFF3B0764),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.VisibilityOff,
-                            contentDescription = null,
-                            tint = Color(0xFFD8B4FE),
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Private Mode Active",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = Color(0xFFFAF5FF)
-                            )
-                            Text(
-                                text = "Everything from entry until exit will be permanently deleted.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color(0xFFE9D5FF)
-                            )
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(50),
-                            color = Color(0xFF7C3AED),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .clickable { onExitPrivateMode() }
-                        ) {
-                            Text(
-                                text = "Exit & Wipe",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Color.White,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Transient In-Memory Confirmation After Exiting Private Mode (Never Persisted)
-            AnimatedVisibility(
-                visible = !uiState.ephemeralPrivateNotice.isNullOrBlank() && !uiState.settings.privateModeActive
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.CheckCircleOutline,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Text(
-                            text = uiState.ephemeralPrivateNotice.orEmpty(),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer
-                        )
-                    }
-                }
-            }
-
-            // Explicit Fail-Fast Error Banner (Never Silent)
-            AnimatedVisibility(visible = !uiState.bannerError.isNullOrBlank()) {
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.ErrorOutline,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onErrorContainer,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Text(
-                            text = uiState.bannerError.orEmpty(),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                            modifier = Modifier.weight(1f)
-                        )
-                        IconButton(
-                            onClick = onDismissError,
-                            modifier = Modifier.size(32.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Close,
-                                contentDescription = "Dismiss error",
-                                tint = MaterialTheme.colorScheme.onErrorContainer,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                }
-            }
-
-            HeldSummaryCard(
-                digestCount = uiState.digestItems.size,
-                spamCountToday = uiState.spamCountToday,
-                onOpenDigest = {
-                    keyboardController?.hide()
-                    showDigestSheet = true
-                },
-                onOpenSpamVault = { showSpamSheet = true },
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-            )
-
-            LazyColumn(
-                state = listState,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                if (uiState.showSetupCard) {
-                    item(key = "onboarding_card") {
-                        OnboardingCard(
-                            hasApiKey = uiState.settings.hasApiKey,
-                            isValidatingKey = uiState.isValidatingKey,
-                            permissions = uiState.permissions,
-                            onValidateAndSaveKey = onValidateAndSaveKey,
-                            onRequestNotificationPermission = onRequestNotificationPermission,
-                            onRequestRuntimePermissions = onRequestRuntimePermissions
-                        )
-                    }
-                }
-
-                if (uiState.timeline.isEmpty() && !uiState.isSendingText) {
-                    item(key = "calm_empty_state") {
-                        EmptyConversationWelcome(
-                            voiceName = uiState.settings.voiceName,
-                            onPickSuggestion = { prompt ->
-                                onSendMessage(prompt)
-                            }
-                        )
-                    }
-                } else {
-                    items(uiState.timeline, key = { it.id }) { turn ->
-                        ConversationTurnItem(
-                            turn = turn,
-                            onUndoReceipt = { onUndoReceipt(turn) }
-                        )
-                    }
-                }
-
-                if (uiState.isSendingText) {
-                    item(key = "thinking_indicator") {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp)
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp
-                            )
-                            Text(
-                                text = "Thinking...",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Thumb-Zone Morphing Composer (Mic when empty -> Send when typing)
-            ThumbZoneComposer(
-                draftText = draftText,
-                onDraftChange = { draftText = it },
-                isSending = uiState.isSendingText,
-                isVoiceActive = uiState.voiceSession.isActive,
-                isPrivateMode = uiState.settings.privateModeActive,
-                focusRequester = focusRequester,
-                onSend = {
-                    val toSend = draftText.trim()
-                    if (toSend.isNotEmpty()) {
-                        draftText = ""
-                        onSendMessage(toSend)
-                    }
-                },
-                onMicClick = onLaunchLiveVoice
-            )
+        when {
+            state.settings.privateModeActive ->
+                Notice("Private conversation", "Exit", model::togglePrivateMode)
+            state.isPairing -> Notice("Pairing with Joan…", "Cancel", model::cancelPairing)
+            state.settings.isPaired && !state.connected ->
+                Notice("Using phone rules. You can review alerts and draft a message while Joan is offline.")
+            !state.settings.gatekeeperEnabled ->
+                Notice("Notification filtering is paused.", "Resume", model::toggleGatekeeper)
+            state.notice != null -> Notice(state.notice)
         }
+        if (state.bannerError != null) Notice(state.bannerError, "Dismiss", model::dismissBannerError, error = true)
 
-        if (showDigestSheet) {
-            NotificationDigestSheet(
-                digestItems = uiState.digestItems,
-                onOpenItem = { item ->
-                    showDigestSheet = false
-                    onOpenNotification(item)
-                },
-                onTeachItem = onTeachNotification,
-                onClearAll = onClearDigest,
-                onDismiss = { showDigestSheet = false }
-            )
-        }
-
-        if (showMemorySheet) {
-            MemorySheet(
-                memories = uiState.activeMemories,
-                onCreateMemory = onCreateMemory,
-                onUpdateMemory = onUpdateMemory,
-                onDeleteMemory = onDeleteMemory,
-                onDismiss = { showMemorySheet = false }
-            )
-        }
-
-        if (showSpamSheet) {
-            SpamVaultSheet(
-                spamRecords = uiState.spamRecords,
-                onRescueItem = { rescued ->
-                    val who = rescued.sender.ifBlank { rescued.title }
-                    onTeachNotification(
-                        rescued,
-                        TriageTier.SUMMARY,
-                        "Do not disregard messages from '$who' in ${rescued.appName} as spam; include them in the summary or evaluate normally."
-                    )
-                },
-                onPurgeAll = onPurgeSpam,
-                onDismiss = { showSpamSheet = false }
-            )
-        }
-
-        if (showControlsSheet) {
-            SettingsTraceSheet(
-                settings = uiState.settings,
-                permissions = uiState.permissions,
-                spamTotalCount = uiState.spamRecords.size,
-                recentTraces = uiState.recentTraces,
-                onToggleGatekeeper = onToggleGatekeeper,
-                onTogglePrivateMode = onTogglePrivateMode,
-                onSetTriageModel = onSetTriageModel,
-                onSetTriageThinkingLevel = onSetTriageThinkingLevel,
-                onSelectVoice = onSelectVoice,
-                onPasteApiKey = onValidateAndSaveKey,
-                onOpenSpamVault = { showSpamSheet = true },
-                onDismiss = { showControlsSheet = false }
-            )
-        }
-    }
-}
-
-@Composable
-private fun WorkspaceHeader(
-    uiState: MainUiState,
-    onStatusPillClick: () -> Unit,
-    onOpenMemories: () -> Unit,
-    onOpenControls: () -> Unit
-) {
-    val isPrivate = uiState.settings.privateModeActive || uiState.voiceSession.isPrivateMode
-    val statusText: String
-    val dotColor: Color
-
-    when {
-        isPrivate && uiState.voiceSession.isActive -> {
-            statusText = "Private · ${uiState.voiceSession.activeVoiceName}"
-            dotColor = Color(0xFFD8B4FE)
-        }
-        isPrivate -> {
-            statusText = "Private Mode"
-            dotColor = Color(0xFFD8B4FE)
-        }
-        uiState.voiceSession.isActive -> {
-            statusText = "Live · ${uiState.voiceSession.activeVoiceName}"
-            dotColor = MaterialTheme.colorScheme.primary
-        }
-        !uiState.settings.hasApiKey || !uiState.permissions.coreGatekeeperReady -> {
-            statusText = "Setup Needed"
-            dotColor = MaterialTheme.colorScheme.tertiary
-        }
-        uiState.settings.gatekeeperEnabled -> {
-            statusText = "Gatekeeper On"
-            dotColor = Color(0xFF34A853)
-        }
-        else -> {
-            statusText = "Gatekeeper Paused"
-            dotColor = MaterialTheme.colorScheme.outline
-        }
-    }
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(56.dp)
-            .padding(horizontal = 16.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        // Status Pill
-        Surface(
-            shape = RoundedCornerShape(50),
-            color = if (isPrivate) Color(0xFF4C1D95) else MaterialTheme.colorScheme.surfaceContainerHigh,
-            modifier = Modifier
-                .clip(RoundedCornerShape(50))
-                .clickable { onStatusPillClick() }
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                if (isPrivate) {
-                    Icon(
-                        imageVector = Icons.Outlined.VisibilityOff,
-                        contentDescription = null,
-                        tint = Color(0xFFE9D5FF),
-                        modifier = Modifier.size(15.dp)
-                    )
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(dotColor)
-                    )
-                }
-                Text(
-                    text = statusText,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = if (isPrivate) Color(0xFFFAF5FF) else MaterialTheme.colorScheme.onSurface
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            val recordId = selected
+            when {
+                recordId != null -> NotificationDetails(
+                    recordId, state, model, back = { selected = null }
                 )
-            }
-        }
-
-        // Right Actions: Memories + Controls
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Surface(
-                shape = RoundedCornerShape(50),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .clickable { onOpenMemories() }
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Psychology,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                        tint = MaterialTheme.colorScheme.primary
-                    )
-                    val memCount = uiState.activeMemories.size
-                    Text(
-                        text = if (memCount > 0) "Rules ($memCount)" else "Rules",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                }
-            }
-
-            IconButton(
-                onClick = onOpenControls,
-                modifier = Modifier.size(48.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.Tune,
-                    contentDescription = "Controls and audit",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun EmptyConversationWelcome(
-    voiceName: String,
-    onPickSuggestion: (String) -> Unit
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 28.dp, horizontal = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        Icon(
-            imageVector = Icons.Outlined.AutoAwesome,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.size(28.dp)
-        )
-        Text(
-            text = "Quiet watch is active.",
-            style = MaterialTheme.typography.headlineSmall,
-            color = MaterialTheme.colorScheme.onSurface
-        )
-        Text(
-            text = "Talk by voice ($voiceName) or type below to define what matters to you, inspect held notifications, or change voices anytime.",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-
-        val starterPrompts = listOf(
-            "Summarize what you're holding right now",
-            "Go into private mode",
-            "Switch to a warm, breezy voice",
-            "What rules do you currently remember?"
-        )
-
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            starterPrompts.forEach { prompt ->
-                AssistChip(
-                    onClick = { onPickSuggestion(prompt) },
-                    label = { Text(prompt) }
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun ConversationTurnItem(
-    turn: ConversationTurnEntity,
-    onUndoReceipt: () -> Unit
-) {
-    when (turn.role) {
-        TurnRole.USER -> {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(
-                        topStart = 20.dp,
-                        topEnd = 20.dp,
-                        bottomStart = 20.dp,
-                        bottomEnd = 6.dp
-                    ),
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    modifier = Modifier.widthIn(max = 310.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 15.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        if (turn.modality == TurnModality.VOICE) {
-                            Icon(
-                                imageVector = Icons.Outlined.GraphicEq,
-                                contentDescription = "Spoken turn",
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f),
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                        Text(
-                            text = turn.text,
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer
-                        )
-                    }
-                }
-            }
-        }
-
-        TurnRole.ASSISTANT -> {
-            // Borderless editorial prose (zero chat-bubble clutter)
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 4.dp, end = 20.dp, top = 2.dp, bottom = 2.dp)
-            ) {
-                Text(
-                    text = turn.text,
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-            }
-        }
-
-        TurnRole.ACTION_RECEIPT -> {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.CheckCircleOutline,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = turn.receiptTitle ?: "Agent Action",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        val sub = turn.receiptSubtitle ?: turn.text
-                        if (sub.isNotBlank()) {
-                            Text(
-                                text = sub,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-
-                    if (turn.undoActionType != UndoActionType.NONE) {
-                        if (turn.undone) {
-                            Text(
-                                text = "Undone",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.outline
-                            )
-                        } else {
-                            TextButton(onClick = onUndoReceipt) {
-                                Text("Undo")
+                page == Page.CHAT -> Chat(state, model::undoActionReceipt)
+                page == Page.FOR_YOU -> if (canBrowse) picksState.SaveableStateProvider(Page.FOR_YOU) {
+                    ForYou(
+                        model, foreground, state.connected, undo,
+                        ask = { pick ->
+                            if (model.draftQuestion(pick)) {
+                                navigate(Page.CHAT, typing = true)
+                                focus.requestFocus()
+                                ime?.show()
                             }
                         }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ThumbZoneComposer(
-    draftText: String,
-    onDraftChange: (String) -> Unit,
-    isSending: Boolean,
-    isVoiceActive: Boolean,
-    isPrivateMode: Boolean,
-    focusRequester: FocusRequester,
-    onSend: () -> Unit,
-    onMicClick: () -> Unit
-) {
-    val hasText = draftText.isNotBlank()
-    val accentColor = if (isPrivateMode) Color(0xFF7C3AED) else MaterialTheme.colorScheme.primary
-    val onAccentColor = if (isPrivateMode) Color.White else MaterialTheme.colorScheme.onPrimary
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.Bottom,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        Surface(
-            shape = RoundedCornerShape(26.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            modifier = Modifier.weight(1f)
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 18.dp, vertical = 14.dp),
-                contentAlignment = Alignment.CenterStart
-            ) {
-                if (draftText.isEmpty()) {
-                    Text(
-                        text = if (isPrivateMode) {
-                            "Message privately (erased on exit)..."
-                        } else {
-                            "Talk or teach what's important..."
-                        },
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                BasicTextField(
-                    value = draftText,
-                    onValueChange = onDraftChange,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .focusRequester(focusRequester),
-                    textStyle = MaterialTheme.typography.bodyLarge.copy(
-                        color = MaterialTheme.colorScheme.onSurface
-                    ),
-                    cursorBrush = SolidColor(accentColor),
-                    maxLines = 5,
-                    keyboardOptions = KeyboardOptions(
-                        capitalization = KeyboardCapitalization.Sentences,
-                        imeAction = ImeAction.Send
-                    ),
-                    keyboardActions = KeyboardActions(
-                        onSend = { if (hasText && !isSending) onSend() }
-                    )
+                page == Page.HISTORY -> NotificationHistory(
+                    day, history, model,
+                    onOpen = { manager.clearFocus(); selected = it },
+                    onBack = { navigate(Page.TODAY) }
+                )
+                else -> NotificationInbox(
+                    state, day,
+                    list = when (page) {
+                        Page.SPAM -> spamList
+                        Page.HELD -> heldList
+                        else -> todayList
+                    },
+                    spam = page == Page.SPAM, heldOnly = page == Page.HELD,
+                    onOpen = { manager.clearFocus(); selected = it },
+                    onHistory = { navigate(Page.HISTORY) },
+                    onDismiss = model::dismissNotification,
+                    onSpam = { navigate(Page.SPAM) }, onBack = { navigate(Page.TODAY) },
+                    onClear = model::clearDigest, onPurge = model::purgeAllSpam,
+                    onRules = { manager.clearFocus(); sheet = Sheet.RULES },
+                    onAllow = { request(Manifest.permission.POST_NOTIFICATIONS) }, onPair = model::pair
                 )
             }
+            SnackbarHost(undo, Modifier.align(Alignment.BottomCenter))
         }
-
-        // Morphing 48dp Action Button: Mic when empty, Send when text entered
-        FilledIconButton(
-            onClick = {
-                if (hasText) {
-                    if (!isSending) onSend()
-                } else {
-                    onMicClick()
+        Composer(
+            draft, model::editDraft, state, focus,
+            send = { if (model.sendDraft()) navigate(Page.CHAT, typing = true) },
+            voice = { manager.clearFocus(); launchVoice() }
+        )
+    }
+    when (sheet) {
+        Sheet.RULES -> MemorySheet(
+            state.activeMemories, model::createMemoryFromUi, model::updateMemoryFromUi,
+            model::deactivateMemory, onDismiss = { sheet = null }
+        )
+        Sheet.SETTINGS -> SettingsTraceSheet(
+            state, model, request, setWake,
+            onOpenRules = { sheet = Sheet.RULES },
+            onOpenSpamVault = { navigate(Page.SPAM) },
+            onDismiss = { sheet = null }
+        )
+        null -> Unit
+    }
+    if (state.isPairing && state.connection.startsWith(PAIR_CONFIRM)) {
+        AlertDialog(
+            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false),
+            onDismissRequest = model::cancelPairing,
+            title = { Text("Confirm on your Jetson") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Text(
+                        state.connection.removePrefix(PAIR_CONFIRM),
+                        style = MaterialTheme.typography.headlineLarge.copy(
+                            fontFamily = FontFamily.Monospace, letterSpacing = 3.sp
+                        ),
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text("Type these six digits in the Jetson terminal to approve this phone.")
                 }
             },
-            enabled = !isSending,
-            shape = CircleShape,
-            colors = IconButtonDefaults.filledIconButtonColors(
-                containerColor = accentColor,
-                contentColor = onAccentColor
-            ),
-            modifier = Modifier.size(48.dp)
-        ) {
-            AnimatedContent(targetState = hasText, label = "composer_action_morph") { typing ->
-                if (typing) {
-                    Icon(
-                        imageVector = Icons.Outlined.ArrowUpward,
-                        contentDescription = "Send message"
-                    )
-                } else {
-                    Icon(
-                        imageVector = if (isVoiceActive) Icons.Outlined.GraphicEq else Icons.Outlined.Mic,
-                        contentDescription = "Start synchronous voice chat"
-                    )
+            confirmButton = { TextButton(onClick = model::cancelPairing) { Text("Cancel pairing") } }
+        )
+    }
+}
+
+@Composable
+private fun ForYou(
+    model: MainViewModel, foreground: ForegroundRefresh, connected: Boolean,
+    undo: SnackbarHostState, ask: (Pick) -> Unit
+) {
+    val feed = model.picks
+    val picks by feed.state.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
+    var refresh by remember { mutableIntStateOf(0) }
+    var handledRefresh by remember { mutableIntStateOf(0) }
+    LaunchedEffect(foreground, connected, refresh) {
+        foreground.poll(300_000) {
+            val force = handledRefresh != refresh
+            handledRefresh = refresh
+            feed.refresh(connected || force, force)
+            feed.pollRefresh()
+        }
+    }
+    PicksPage(
+        state = picks,
+        onRefresh = { refresh++ },
+        onOpened = feed::opened,
+        onSave = feed::toggleSave,
+        onHide = { pick ->
+            feed.hide(pick)
+            scope.launch {
+                undo.currentSnackbarData?.dismiss()
+                if (undo.showSnackbar("Article hidden", "Undo", duration = SnackbarDuration.Short) ==
+                    SnackbarResult.ActionPerformed) feed.unhide(pick)
+            }
+        },
+        onAsk = ask
+    )
+}
+
+@Composable
+private fun Notice(message: String, action: String? = null, onAction: () -> Unit = {}, error: Boolean = false) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        Modifier.fillMaxWidth().padding(top = 8.dp)
+            .background(if (error) colors.errorContainer else colors.tertiaryContainer, RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp).semantics { liveRegion = LiveRegionMode.Polite },
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            message, Modifier.weight(1f).padding(vertical = 9.dp), style = MaterialTheme.typography.bodySmall,
+            color = if (error) colors.onErrorContainer else colors.onTertiaryContainer,
+            maxLines = 4, overflow = TextOverflow.Ellipsis
+        )
+        if (action != null) TextButton(onClick = onAction) { Text(action) }
+    }
+}
+
+@Composable
+private fun Chat(state: MainUiState, undo: (ConversationTurnEntity) -> Unit) {
+    val scroll = rememberLazyListState()
+    val turns = state.timeline
+    val last = turns.lastOrNull()
+    LaunchedEffect(last?.id, last?.text, state.isSendingText) {
+        if (scroll.firstVisibleItemIndex <= 1 || last?.role == TurnRole.USER) scroll.scrollToItem(0)
+    }
+    LazyColumn(
+        Modifier.fillMaxSize(), state = scroll, reverseLayout = true,
+        contentPadding = PaddingValues(vertical = 18.dp), verticalArrangement = Arrangement.spacedBy(18.dp, Alignment.Bottom)
+    ) {
+        if (state.isSendingText) item {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                Text("Joan is responding…", style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+        if (turns.isEmpty() && !state.isSendingText) item {
+            Text(
+                when {
+                    !state.settings.isPaired -> "Pair with Joan on Today to start chatting."
+                    state.settings.privateModeActive -> "This private conversation clears when you exit."
+                    else -> "Type a message or tap the microphone to talk to Joan."
+                },
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        items(turns.asReversed(), key = { "${it.sessionId}:${it.id}:${it.role}" }) { turn ->
+            if (turn.role == TurnRole.ACTION_RECEIPT) {
+                Receipt(turn) { undo(turn) }
+            } else {
+                val user = turn.role == TurnRole.USER
+                Column(Modifier.fillMaxWidth(), horizontalAlignment = if (user) Alignment.End else Alignment.Start) {
+                    val origin = when (turn.sessionId) {
+                        "home" -> "At home"
+                        "private" -> "Private"
+                        "temporary" -> if (state.isSendingText) "On this phone" else "Temporary review"
+                        "joan" -> "Shared"
+                        else -> "On this phone"
+                    }
+                    SectionLabel("${if (user) "You" else "Joan"} · $origin · ${clockLabel(turn.timestamp)}")
+                    if (user) {
+                        Text(
+                            turn.text, Modifier.widthIn(max = 340.dp)
+                                .background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(20.dp, 20.dp, 4.dp, 20.dp))
+                                .padding(horizontal = 16.dp, vertical = 11.dp),
+                            style = MaterialTheme.typography.bodyLarge
+                        )
+                    } else Text(turn.text, style = MaterialTheme.typography.bodyLarge)
                 }
             }
         }
+    }
+}
+
+@Composable
+internal fun Composer(
+    draft: String, edit: (String) -> Unit, state: MainUiState, focus: FocusRequester, send: () -> Unit, voice: () -> Unit
+) {
+    val typing = draft.isNotBlank()
+    val colors = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(30.dp)
+    var focused by remember { mutableStateOf(false) }
+    val enabled = if (typing) state.connected && !state.isSendingText else state.connected || state.voiceSession.isActive
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp).background(colors.primaryContainer, shape)
+            .then(if (focused) Modifier.border(1.dp, colors.primary, shape) else Modifier)
+            .padding(start = 18.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        BasicTextField(
+            value = draft, onValueChange = edit,
+            modifier = Modifier.weight(1f).focusRequester(focus).onFocusChanged { focused = it.isFocused },
+            textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onPrimaryContainer),
+            cursorBrush = SolidColor(colors.primary), maxLines = 5,
+            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Send),
+            keyboardActions = KeyboardActions(onSend = { if (typing && enabled) send() }),
+            decorationBox = { field ->
+                Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 10.dp), contentAlignment = Alignment.CenterStart) {
+                    if (draft.isEmpty()) Text(
+                        if (state.settings.privateModeActive) "Message privately" else "Message Joan",
+                        color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis
+                    )
+                    field()
+                }
+            }
+        )
+        FilledIconButton(onClick = if (typing) send else voice, enabled = enabled, modifier = Modifier.size(48.dp)) {
+            when {
+                typing -> Icon(Icons.Outlined.ArrowUpward, "Send message")
+                state.voiceSession.isActive -> Icon(Icons.Outlined.GraphicEq, "Return to voice")
+                else -> Icon(Icons.Outlined.Mic, "Talk to Joan")
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ConfirmPhoneAction() {
+    val context = LocalContext.current
+    val owner = LocalLifecycleOwner.current
+    val client = (context.applicationContext as PixelAgentApp).container.joan
+    val pending by client.replyDraft.collectAsStateWithLifecycle(minActiveState = Lifecycle.State.RESUMED)
+    val draft = pending ?: return
+    fun answer(approved: Boolean) {
+        val unlocked = !context.getSystemService(KeyguardManager::class.java).isDeviceLocked
+        client.confirmReply(draft.id, approved && unlocked && owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    DisposableEffect(owner, draft.id) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) answer(false)
+        }
+        owner.lifecycle.addObserver(observer)
+        onDispose { owner.lifecycle.removeObserver(observer) }
+    }
+    key(draft.id) {
+        AlertDialog(
+            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+            onDismissRequest = { answer(false) },
+            title = { Text(if (draft.isReply) "Send reply?" else draft.recipient) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (draft.isReply) Text("${draft.recipient} · ${draft.app}", style = MaterialTheme.typography.titleMedium)
+                    Text(draft.text)
+                }
+            },
+            confirmButton = { Button(onClick = { answer(true) }) { Text(if (draft.isReply) "Send" else "Confirm") } },
+            dismissButton = { TextButton(onClick = { answer(false) }) { Text("Cancel") } }
+        )
     }
 }

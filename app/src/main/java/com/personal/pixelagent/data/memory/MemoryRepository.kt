@@ -36,7 +36,7 @@ data class RetrievedMemoryContext(
 
 class MemoryRepository(
     private val dao: AgentDao,
-    private val embeddingClient: EmbeddingProvider,
+    private val embeddingClient: EmbeddingProvider?,
     private val traceLogger: TraceLogger
 ) {
     private val reindexMutex = Mutex()
@@ -55,21 +55,20 @@ class MemoryRepository(
     ): Long {
         val cleanContent = content.trim()
         require(cleanContent.isNotEmpty()) { "Rule/memory statement cannot be blank." }
-        val vector = embeddingClient.embedText(cleanContent)
-        val normalized = EmbeddingMath.normalizeL2(vector)
+        val normalized = embeddingClient?.embedText(cleanContent)?.let(EmbeddingMath::normalizeL2)
         val id = dao.insertMemory(
             MemoryEntity(
                 category = category,
                 content = cleanContent,
                 sourceSummary = sourceSummary.trim(),
-                embeddingBlob = EmbeddingMath.toBytes(normalized)
+                embeddingBlob = normalized?.let(EmbeddingMath::toBytes)
             )
         )
         traceLogger.logDecision(
             subsystem = "MEMORY",
             eventType = "SAVE_MEMORY",
             reasoningRationale = rationale,
-            decisionPayload = "id=$id category=${category.name} content=$cleanContent"
+            decisionPayload = "id=$id category=${category.name}"
         )
         return id
     }
@@ -87,9 +86,8 @@ class MemoryRepository(
         require(cleanContent.isNotEmpty()) { "Updated rule/memory statement cannot be blank." }
 
         val resolvedCategory = newCategory ?: existing.category
-        val vector = embeddingClient.embedText(cleanContent)
-        val normalized = EmbeddingMath.normalizeL2(vector)
-        val blob = EmbeddingMath.toBytes(normalized)
+        val normalized = embeddingClient?.embedText(cleanContent)?.let(EmbeddingMath::normalizeL2)
+        val blob = normalized?.let(EmbeddingMath::toBytes)
         val now = System.currentTimeMillis()
 
         dao.updateMemoryById(
@@ -114,7 +112,7 @@ class MemoryRepository(
             subsystem = "MEMORY",
             eventType = "UPDATE_MEMORY",
             reasoningRationale = rationale,
-            decisionPayload = "id=$memoryId ${existing.category.name}->${resolvedCategory.name}: '${existing.content}' -> '$cleanContent'"
+            decisionPayload = "id=$memoryId ${existing.category.name}->${resolvedCategory.name}"
         )
         return existing to updated
     }
@@ -127,7 +125,7 @@ class MemoryRepository(
             subsystem = "MEMORY",
             eventType = "DEACTIVATE_MEMORY",
             reasoningRationale = rationale,
-            decisionPayload = "deactivated id=$memoryId content='${existing.content}'"
+            decisionPayload = "deactivated id=$memoryId"
         )
         return existing
     }
@@ -140,7 +138,7 @@ class MemoryRepository(
             subsystem = "MEMORY",
             eventType = "REACTIVATE_MEMORY",
             reasoningRationale = rationale,
-            decisionPayload = "reactivated id=$memoryId content='${existing.content}'"
+            decisionPayload = "reactivated id=$memoryId"
         )
     }
 
@@ -148,7 +146,7 @@ class MemoryRepository(
         val allActive = dao.getActiveMemories()
         val candidates = allActive.filter { it.category != MemoryCategory.STANDING_DIRECTIVE }
 
-        if (queryText.isBlank() || candidates.size <= DIRECT_IN_CONTEXT_THRESHOLD) {
+        if (embeddingClient == null || queryText.isBlank() || candidates.size <= DIRECT_IN_CONTEXT_THRESHOLD) {
             return RetrievedMemoryContext(
                 allActive.filter { it.category == MemoryCategory.STANDING_DIRECTIVE },
                 candidates.take(DIRECT_IN_CONTEXT_THRESHOLD)
@@ -176,7 +174,7 @@ class MemoryRepository(
             it.category != MemoryCategory.STANDING_DIRECTIVE && !EmbeddingMath.hasCurrentFormat(it.embeddingBlob)
         }
         for (batch in unindexedMemories.chunked(REINDEX_BATCH_SIZE)) {
-            val vectors = embeddingClient.embedTexts(batch.map { it.content })
+            val vectors = requireNotNull(embeddingClient).embedTexts(batch.map { it.content })
             for ((memory, vector) in batch.zip(vectors)) {
                 dao.reindexMemory(
                     memoryId = memory.id,

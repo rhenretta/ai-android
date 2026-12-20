@@ -4,6 +4,11 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -63,7 +68,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.personal.pixelagent.PixelAgentApp
-import com.personal.pixelagent.ui.theme.PixelAgentTheme
+import com.personal.pixelagent.ui.theme.JoanTheme
 import com.personal.pixelagent.voice.LiveVoiceForegroundService
 import com.personal.pixelagent.voice.LiveVoiceSessionState
 import com.personal.pixelagent.voice.VoiceSessionPhase
@@ -78,11 +83,12 @@ class VoiceOverlayActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
 
         val app = applicationContext as PixelAgentApp
 
         setContent {
-            PixelAgentTheme {
+            JoanTheme {
                 val sessionState by LiveVoiceForegroundService.sessionState.collectAsStateWithLifecycle()
                 val settingsState by app.container.settingsStore.state.collectAsStateWithLifecycle()
                 var micPermissionDenied by remember { mutableStateOf(false) }
@@ -115,13 +121,22 @@ class VoiceOverlayActivity : ComponentActivity() {
 
                 val isPrivate = sessionState.isPrivateMode || settingsState.privateModeActive
 
+                fun closeVoice() {
+                    LiveVoiceForegroundService.stop(this)
+                    finish()
+                }
+                BackHandler { closeVoice() }
+                ConfirmPhoneAction()
                 FloatingVoiceSheetContent(
                     state = sessionState,
                     isPrivateMode = isPrivate,
                     micPermissionDenied = micPermissionDenied,
-                    onDismissScrim = { finish() },
+                    onDismissScrim = { closeVoice() },
                     onToggleMute = { LiveVoiceForegroundService.toggleMute(this) },
-                    onExitPrivateMode = { LiveVoiceForegroundService.exitPrivateMode(this) },
+                    onExitPrivateMode = {
+                        closeVoice()
+                        LiveVoiceForegroundService.exitPrivateMode(this)
+                    },
                     onSwitchToText = {
                         LiveVoiceForegroundService.stop(this)
                         val textIntent = Intent(this, MainActivity::class.java).apply {
@@ -169,7 +184,7 @@ private fun FloatingVoiceSheetContent(
         Surface(
             shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
             color = MaterialTheme.colorScheme.surface,
-            tonalElevation = 6.dp,
+            tonalElevation = 0.dp,
             modifier = Modifier
                 .fillMaxWidth()
                 .clickable(
@@ -182,6 +197,7 @@ private fun FloatingVoiceSheetContent(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 22.dp, vertical = 20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -198,14 +214,14 @@ private fun FloatingVoiceSheetContent(
                 // Voice Persona & Session Phase Pill
                 val prefix = if (isPrivateMode) "Private · " else ""
                 val phaseLabel = when {
-                    micPermissionDenied -> "Microphone Permission Needed"
+                    micPermissionDenied -> "Microphone access needed"
                     state.phase == VoiceSessionPhase.CONNECTING -> "${prefix}Connecting · ${state.activeVoiceName}"
                     state.phase == VoiceSessionPhase.LISTENING -> "${prefix}Listening · ${state.activeVoiceName}"
                     state.phase == VoiceSessionPhase.THINKING -> "${prefix}Thinking · ${state.activeVoiceName}"
                     state.phase == VoiceSessionPhase.SPEAKING -> "${prefix}Speaking · ${state.activeVoiceName}"
                     state.phase == VoiceSessionPhase.MUTED -> "${prefix}Mic Muted · ${state.activeVoiceName}"
-                    state.phase == VoiceSessionPhase.ERROR -> "Connection Error"
-                    else -> "${prefix}Live · ${state.activeVoiceName}"
+                    state.phase == VoiceSessionPhase.ERROR -> "Couldn’t connect"
+                    else -> "${prefix}Joan"
                 }
 
                 val isError = state.phase == VoiceSessionPhase.ERROR || micPermissionDenied
@@ -242,7 +258,7 @@ private fun FloatingVoiceSheetContent(
                     }
                 }
 
-                // 5-Bar Live Cadence Waveform
+                // Voice waveform
                 VoiceCadenceWaveform(
                     rmsLevel = state.rmsLevel,
                     phase = state.phase,
@@ -251,11 +267,11 @@ private fun FloatingVoiceSheetContent(
 
                 // Rolling 2-line live transcript or explicit error
                 val displayTranscript = when {
-                    micPermissionDenied -> "Microphone permission was denied. Grant audio access to talk synchronously."
-                    state.phase == VoiceSessionPhase.ERROR -> state.errorMessage ?: "OpenAI Realtime connection failed."
+                    micPermissionDenied -> "Allow microphone access in Android settings to talk to Joan."
+                    state.phase == VoiceSessionPhase.ERROR -> state.errorMessage ?: "Check the connection to Joan."
                     state.rollingTranscript.isNotBlank() -> state.rollingTranscript
                     isPrivateMode -> "Private Mode · The local session will be deleted when you exit."
-                    else -> "Speak naturally—barge in anytime, or ask to go into private mode."
+                    else -> "Speak when you’re ready."
                 }
 
                 Text(
@@ -267,7 +283,7 @@ private fun FloatingVoiceSheetContent(
                         MaterialTheme.colorScheme.onSurface
                     },
                     textAlign = TextAlign.Center,
-                    maxLines = 2,
+                    maxLines = 5,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -295,7 +311,7 @@ private fun FloatingVoiceSheetContent(
                                 modifier = Modifier.size(15.dp)
                             )
                             Text(
-                                text = "Erased on exit · Tap to Exit & Wipe",
+                                text = "End voice and clear private chat",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = Color(0xFFFAF5FF)
                             )
@@ -337,9 +353,11 @@ private fun FloatingVoiceSheetContent(
                 ) {
                     FilledTonalButton(
                         onClick = onToggleMute,
+                        enabled = state.isActive,
                         modifier = Modifier
                             .weight(1f)
                             .height(50.dp),
+                        contentPadding = PaddingValues(horizontal = 5.dp),
                         shape = RoundedCornerShape(50)
                     ) {
                         Icon(
@@ -356,6 +374,7 @@ private fun FloatingVoiceSheetContent(
                         modifier = Modifier
                             .weight(1f)
                             .height(50.dp),
+                        contentPadding = PaddingValues(horizontal = 5.dp),
                         shape = RoundedCornerShape(50)
                     ) {
                         Icon(
@@ -373,6 +392,7 @@ private fun FloatingVoiceSheetContent(
                             .weight(1f)
                             .height(50.dp),
                         shape = RoundedCornerShape(50),
+                        contentPadding = PaddingValues(horizontal = 5.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.error,
                             contentColor = MaterialTheme.colorScheme.onError
@@ -409,17 +429,18 @@ private fun VoiceCadenceWaveform(
         label = "breath_factor"
     )
 
-    val weights = listOf(0.45f, 0.8f, 1.0f, 0.75f, 0.5f)
+    val weights = listOf(.12f, .27f, .20f, .41f, .73f, .28f, .17f, .46f, .76f, 1f,
+        .65f, .25f, .51f, .33f, .70f, .55f, .31f, .10f, .22f, .08f)
 
     Row(
-        modifier = Modifier.height(52.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.height(100.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         weights.forEachIndexed { idx, factor ->
             val targetFraction = when (phase) {
                 VoiceSessionPhase.SPEAKING, VoiceSessionPhase.LISTENING -> {
-                    (0.22f + rmsLevel * factor * 0.85f).coerceIn(0.18f, 1f)
+                    (0.07f + (0.22f + rmsLevel * 0.75f) * factor).coerceIn(0.06f, 1f)
                 }
                 VoiceSessionPhase.THINKING, VoiceSessionPhase.CONNECTING -> {
                     (0.2f + idleBreath * factor * 0.65f).coerceIn(0.2f, 0.9f)
@@ -428,14 +449,14 @@ private fun VoiceCadenceWaveform(
             }
             val animatedFraction by animateFloatAsState(
                 targetValue = targetFraction,
-                animationSpec = tween(durationMillis = 90 + idx * 15),
+                animationSpec = tween(durationMillis = 80 + idx % 4 * 10),
                 label = "bar_$idx"
             )
 
             Box(
                 modifier = Modifier
-                    .width(7.dp)
-                    .height((52f * animatedFraction).dp)
+                    .width(4.dp)
+                    .height((100f * animatedFraction).dp)
                     .clip(CircleShape)
                     .background(
                         when {

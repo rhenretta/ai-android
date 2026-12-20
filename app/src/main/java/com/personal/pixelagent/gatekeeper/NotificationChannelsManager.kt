@@ -78,7 +78,7 @@ class NotificationChannelsManager(private val context: Context) {
             "Active Voice Conversation",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Displayed while OpenAI Realtime voice chat is active."
+            description = "Displayed while you talk to Joan."
             setSound(null, null)
             enableVibration(false)
         }
@@ -88,7 +88,10 @@ class NotificationChannelsManager(private val context: Context) {
         )
     }
 
-    fun canPostNotifications(): Boolean = notificationManager.areNotificationsEnabled()
+    fun canPostNotifications(): Boolean = notificationManager.areNotificationsEnabled() &&
+        listOf(CHANNEL_URGENT, CHANNEL_URGENT_SILENT, CHANNEL_LIVE_SUMMARY).all {
+            notificationManager.getNotificationChannel(it)?.importance != NotificationManager.IMPORTANCE_NONE
+        }
 
     @Synchronized
     fun postUrgentBreakthrough(
@@ -131,6 +134,7 @@ class NotificationChannelsManager(private val context: Context) {
         val silent = channel == CHANNEL_URGENT_SILENT
         val builder = Notification.Builder(context, channel)
             .setSmallIcon(R.drawable.ic_agent_shield)
+            .setVisibility(Notification.VISIBILITY_SECRET)
             .setSubText(headerPrefix)
             .setContentTitle(title)
             .setContentText(body)
@@ -171,6 +175,13 @@ class NotificationChannelsManager(private val context: Context) {
             .suppressUrgentAlert(active.tag ?: urgentNotificationTag(recordId))
             .build()
         notificationManager.notify(active.tag, active.id, updated)
+    }
+
+    @Synchronized
+    fun cancelDismissedAlert(shown: NotificationRecordEntity) {
+        // A newer member of the conversation may already occupy the same Android tag.
+        val active = findUrgentNotification(shown.id) ?: return
+        if (active.sourcePostedAt() == shown.postedAt) notificationManager.cancel(active.tag, active.id)
     }
 
     @Synchronized
@@ -279,6 +290,7 @@ class NotificationChannelsManager(private val context: Context) {
 
         val builder = Notification.Builder(context, CHANNEL_LIVE_SUMMARY)
             .setSmallIcon(R.drawable.ic_agent_shield)
+            .setVisibility(Notification.VISIBILITY_SECRET)
             .setContentTitle(headline)
             .setContentText(contentText)
             .setStyle(expandedStyle)

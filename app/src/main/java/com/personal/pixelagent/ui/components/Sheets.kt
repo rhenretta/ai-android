@@ -1,72 +1,32 @@
 package com.personal.pixelagent.ui.components
 
-import android.content.ClipboardManager
-import android.content.Context
+import android.Manifest
 import android.content.Intent
+import android.net.Uri
 import android.provider.Settings
-import android.text.format.DateUtils
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.Check
-import androidx.compose.material.icons.outlined.ContentPaste
-import androidx.compose.material.icons.outlined.DeleteOutline
-import androidx.compose.material.icons.outlined.Edit
-import androidx.compose.material.icons.outlined.ExpandLess
-import androidx.compose.material.icons.outlined.ExpandMore
-import androidx.compose.material.icons.outlined.Restore
-import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.Button
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.personal.pixelagent.data.local.MemoryCategory
 import com.personal.pixelagent.data.local.MemoryEntity
-import com.personal.pixelagent.data.local.NotificationRecordEntity
-import com.personal.pixelagent.data.local.TraceLogEntity
-import com.personal.pixelagent.data.local.TriageTier
-import com.personal.pixelagent.data.settings.AgentSettingsSnapshot
-import com.personal.pixelagent.data.settings.SecureSettingsStore
-import com.personal.pixelagent.network.OpenAiVoiceCatalog
-import com.personal.pixelagent.ui.PermissionReadinessState
+import com.personal.pixelagent.gatekeeper.SenderAlerts
+import com.personal.pixelagent.ui.MainUiState
+import com.personal.pixelagent.ui.MainViewModel
+import com.personal.pixelagent.voice.JoanWakeService
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -114,7 +74,7 @@ fun MemorySheet(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = "Rules & Memories",
+                    text = "Phone rules",
                     style = MaterialTheme.typography.headlineSmall,
                     color = MaterialTheme.colorScheme.onSurface
                 )
@@ -130,12 +90,12 @@ fun MemorySheet(
                             modifier = Modifier.size(16.dp)
                         )
                     },
-                    label = { Text(if (isCreatingNew) "Close" else "New Rule") }
+                    label = { Text(if (isCreatingNew) "Close" else "New rule") }
                 )
             }
             Spacer(Modifier.height(4.dp))
             Text(
-                text = "Your assistant can inspect, create, edit, and delete these rules directly in voice or text chat—or you can adjust them manually below.",
+                text = "Joan checks these rules when screening notifications. You can ask her in Chat to alert you when someone messages you across apps.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -158,18 +118,20 @@ fun MemorySheet(
                             onValueChange = { newRuleText = it },
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(14.dp),
-                            placeholder = { Text("Write a self-contained rule or relationship note...") },
+                            placeholder = { Text("Hold messages from 'Weekend ride' in 'Messages'.") },
                             minLines = 2,
                             maxLines = 4
                         )
+                        val senderRule = SenderAlerts.parse(newRuleText.trim()) != null
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             categoryLabels.forEach { (cat, label) ->
-                                val selected = newRuleCategory == cat
+                                val selected = (if (senderRule) MemoryCategory.STANDING_DIRECTIVE else newRuleCategory) == cat
                                 FilterChip(
                                     selected = selected,
+                                    enabled = !senderRule || selected,
                                     onClick = { newRuleCategory = cat },
                                     label = { Text(label) }
                                 )
@@ -193,7 +155,7 @@ fun MemorySheet(
                                 onClick = {
                                     val clean = newRuleText.trim()
                                     if (clean.isNotEmpty()) {
-                                        onCreateMemory(newRuleCategory, clean)
+                                        onCreateMemory(if (senderRule) MemoryCategory.STANDING_DIRECTIVE else newRuleCategory, clean)
                                         newRuleText = ""
                                         isCreatingNew = false
                                     }
@@ -216,7 +178,7 @@ fun MemorySheet(
                         .padding(bottom = 28.dp)
                 ) {
                     Text(
-                        text = "No custom rules yet. Tap 'New Rule' above or tell your assistant in voice/text who matters to you and how notifications should be handled.",
+                        text = "Add a rule here or open a notification to choose what happens next time.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(18.dp)
@@ -275,13 +237,16 @@ fun MemorySheet(
                                                 minLines = 2,
                                                 maxLines = 5
                                             )
+                                            val senderRule = SenderAlerts.parse(editingText.trim()) != null
+                                            val category = if (senderRule) MemoryCategory.STANDING_DIRECTIVE else editingCategory
                                             FlowRow(
                                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                                             ) {
                                                 categoryLabels.forEach { (c, label) ->
                                                     FilterChip(
-                                                        selected = editingCategory == c,
+                                                        selected = category == c,
+                                                        enabled = !senderRule || category == c,
                                                         onClick = { editingCategory = c },
                                                         label = { Text(label) }
                                                     )
@@ -300,7 +265,7 @@ fun MemorySheet(
                                                     onClick = {
                                                         val clean = editingText.trim()
                                                         if (clean.isNotEmpty()) {
-                                                            onUpdateMemory(mem.id, editingCategory, clean)
+                                                            onUpdateMemory(mem.id, category, clean)
                                                             editingId = null
                                                         }
                                                     },
@@ -363,546 +328,159 @@ fun MemorySheet(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SpamVaultSheet(
-    spamRecords: List<NotificationRecordEntity>,
-    onRescueItem: (NotificationRecordEntity) -> Unit,
-    onPurgeAll: () -> Unit,
-    onDismiss: () -> Unit
+private fun SwitchRow(
+    title: String, body: String, checked: Boolean, enabled: Boolean = true, onToggle: (Boolean) -> Unit
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var searchQuery by rememberSaveable { mutableStateOf("") }
-
-    val filtered = remember(spamRecords, searchQuery) {
-        val q = searchQuery.trim()
-        if (q.isEmpty()) {
-            spamRecords
-        } else {
-            spamRecords.filter {
-                it.title.contains(q, ignoreCase = true) ||
-                    it.body.contains(q, ignoreCase = true) ||
-                    it.appName.contains(q, ignoreCase = true) ||
-                    it.sender.contains(q, ignoreCase = true)
-            }
-        }
-    }
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surface
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 20.dp, vertical = 8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = "Disregarded Spam (${spamRecords.size})",
-                    style = MaterialTheme.typography.headlineSmall,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                if (spamRecords.isNotEmpty()) {
-                    TextButton(onClick = onPurgeAll) {
-                        Text("Empty Spam")
-                    }
-                }
-            }
-
-            Text(
-                text = "Notifications classified as spam. Rescue an item to correct how Gatekeeper treats similar notifications.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            Spacer(Modifier.height(12.dp))
-
-            if (spamRecords.isNotEmpty()) {
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    shape = RoundedCornerShape(16.dp),
-                    leadingIcon = {
-                        Icon(Icons.Outlined.Search, contentDescription = null)
-                    },
-                    placeholder = { Text("Search sender, app, or message...") }
-                )
-                Spacer(Modifier.height(12.dp))
-            }
-
-            if (filtered.isEmpty()) {
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 28.dp)
-                ) {
-                    Text(
-                        text = if (spamRecords.isEmpty()) "Spam vault is empty." else "No disregarded items match '$searchQuery'.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(18.dp)
-                    )
-                }
-            } else {
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f, fill = false)
-                        .padding(bottom = 24.dp)
-                ) {
-                    items(filtered, key = { it.id }) { item ->
-                        val relTime = DateUtils.getRelativeTimeSpanString(
-                            item.postedAt,
-                            System.currentTimeMillis(),
-                            DateUtils.MINUTE_IN_MILLIS,
-                            DateUtils.FORMAT_ABBREV_RELATIVE
-                        ).toString()
-
-                        Surface(
-                            shape = RoundedCornerShape(16.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    text = "${item.appName} · $relTime",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Text(
-                                    text = item.title,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                if (item.body.isNotBlank()) {
-                                    Text(
-                                        text = item.body,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                Text(
-                                    text = "Why disregarded: ${item.reasoningRationale}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.outline
-                                )
-                                AssistChip(
-                                    onClick = { onRescueItem(item) },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = Icons.Outlined.Restore,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    },
-                                    label = { Text("Not spam · Rescue & Teach") }
-                                )
-                            }
-                        }
-                    }
-                }
-            }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(title, style = MaterialTheme.typography.titleMedium)
+            Text(body, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
+        Switch(checked = checked, onCheckedChange = onToggle, enabled = enabled)
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsTraceSheet(
-    settings: AgentSettingsSnapshot,
-    permissions: PermissionReadinessState,
-    spamTotalCount: Int,
-    recentTraces: List<TraceLogEntity>,
-    onToggleGatekeeper: () -> Unit,
-    onTogglePrivateMode: () -> Unit,
-    onSetTriageModel: (String) -> Unit,
-    onSetTriageThinkingLevel: (String) -> Unit,
-    onSelectVoice: (String) -> Unit,
-    onPasteApiKey: (String) -> Unit,
-    onOpenSpamVault: () -> Unit,
-    onDismiss: () -> Unit
+    state: MainUiState, model: MainViewModel,
+    request: (String) -> Unit, setWake: (Boolean) -> Unit, onOpenRules: () -> Unit,
+    onOpenSpamVault: () -> Unit, onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var showAuditTraces by rememberSaveable { mutableStateOf(false) }
-    var showAllVoices by rememberSaveable { mutableStateOf(false) }
-
-    val voicesToDisplay = remember(showAllVoices) {
-        if (showAllVoices) OpenAiVoiceCatalog.BUILT_IN_VOICES else OpenAiVoiceCatalog.BUILT_IN_VOICES.take(8)
-    }
-
+    val settings = state.settings
+    val permissions = state.permissions
+    val wake by JoanWakeService.enabled.collectAsStateWithLifecycle()
+    val wakeError by JoanWakeService.error.collectAsStateWithLifecycle()
+    var showAudit by rememberSaveable { mutableStateOf(false) }
+    var unpair by remember { mutableStateOf(false) }
+    val colors = MaterialTheme.colorScheme
+    val busy = state.isSendingText || state.voiceSession.isActive
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surface
+        onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = colors.surface
     ) {
         LazyColumn(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 20.dp),
+            contentPadding = PaddingValues(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             item {
-                Text(
-                    text = "Controls & Audit",
-                    style = MaterialTheme.typography.headlineSmall,
-                    color = MaterialTheme.colorScheme.onSurface
+                Text("Settings", style = MaterialTheme.typography.headlineLarge)
+                Spacer(Modifier.height(16.dp))
+                SectionLabel("Conversation")
+                SwitchRow(
+                    "Private Mode",
+                    if (busy) "Finish this turn before switching modes."
+                    else "Keep this conversation out of shared history. Private messages clear when you exit.",
+                    settings.privateModeActive, enabled = !busy
+                ) { model.togglePrivateMode() }
+                SwitchRow(
+                    "Listen for “Hey Joan”",
+                    "This phone listens locally, even when locked. A notification shows when the mic is on. Unlock to hear private details or take action.",
+                    wake, enabled = settings.isPaired || wake, onToggle = setWake
                 )
-            }
-
-            item {
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Notification Gatekeeper",
-                                    style = MaterialTheme.typography.titleSmall
-                                )
-                                Text(
-                                    text = "Summarizes routine alerts. Android Do Not Disturb and ringer settings govern urgent alert sounds.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Switch(
-                                checked = settings.gatekeeperEnabled,
-                                onCheckedChange = { onToggleGatekeeper() }
-                            )
-                        }
-
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = if (settings.privateModeActive) "Private Mode · Active" else "Private Mode",
-                                    style = MaterialTheme.typography.titleSmall
-                                )
-                                Text(
-                                    text = "Ask by voice/text or toggle here. Exiting deletes the local session from entry through exit.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Switch(
-                                checked = settings.privateModeActive,
-                                onCheckedChange = { onTogglePrivateMode() }
-                            )
-                        }
-
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(
-                                text = "Notification Triage Reasoning & Speed",
-                                style = MaterialTheme.typography.titleSmall
-                            )
-                            Text(
-                                text = "Triage checks sender identity and topic scope before applying a sender-specific rule.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                val triageOptions = listOf(
-                                    SecureSettingsStore.DEFAULT_TRIAGE_MODEL to "GPT-6.1 Terra",
-                                    SecureSettingsStore.LIGHT_TRIAGE_MODEL to "GPT-6 Luna"
-                                )
-                                triageOptions.forEach { (modelId, label) ->
-                                    val selected = settings.triageModel == modelId
-                                    FilterChip(
-                                        selected = selected,
-                                        onClick = { onSetTriageModel(modelId) },
-                                        leadingIcon = if (selected) {
-                                            {
-                                                Icon(
-                                                    imageVector = Icons.Outlined.Check,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(16.dp)
-                                                )
-                                            }
-                                        } else null,
-                                        label = { Text(label) }
-                                    )
-                                }
-                            }
-
-                            Text(
-                                text = "Thinking Effort",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                val thinkingOptions = listOf(
-                                    "low" to "Low · Fast Thinking",
-                                    "medium" to "Medium · Balanced",
-                                    "high" to "High · Deepest"
-                                )
-                                thinkingOptions.forEach { (lvl, label) ->
-                                    val selected = settings.triageThinkingLevel == lvl
-                                    FilterChip(
-                                        selected = selected,
-                                        onClick = { onSetTriageThinkingLevel(lvl) },
-                                        leadingIcon = if (selected) {
-                                            {
-                                                Icon(
-                                                    imageVector = Icons.Outlined.Check,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(16.dp)
-                                                )
-                                            }
-                                        } else null,
-                                        label = { Text(label) }
-                                    )
-                                }
-                            }
-                        }
+                wakeError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = colors.error) }
+                HorizontalDivider(Modifier.padding(vertical = 14.dp))
+                SectionLabel("Notifications")
+                SwitchRow(
+                    "Review notifications", "Sort alerts, hold routine updates and block spam. Android controls notification sounds.",
+                    settings.gatekeeperEnabled
+                ) { model.toggleGatekeeper() }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(onClick = onOpenRules) { Text("Phone rules") }
+                    TextButton(onClick = onOpenSpamVault) { Text("Review spam") }
+                }
+                HorizontalDivider(Modifier.padding(vertical = 14.dp))
+                SectionLabel("Connection")
+                if (settings.isPaired) {
+                    Text(
+                        "${state.connection} · ${settings.joanEndpoint}",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    TextButton(onClick = { unpair = true }, enabled = !busy && !settings.privateModeActive) {
+                        Text("Unpair this phone", color = colors.error)
                     }
                 }
-            }
-
-            // Voice Persona Section
-            item {
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Text(
-                            text = "Live Voice Persona · ${settings.voiceName}",
-                            style = MaterialTheme.typography.titleSmall
-                        )
-                        Text(
-                            text = "Tip: You can ask the assistant in voice or text to look up available voices and switch to any tone on demand.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            voicesToDisplay.forEach { voice ->
-                                val selected = voice.id.equals(settings.voiceName, ignoreCase = true)
-                                FilterChip(
-                                    selected = selected,
-                                    onClick = { onSelectVoice(voice.id) },
-                                    leadingIcon = if (selected) {
-                                        {
-                                            Icon(
-                                                imageVector = Icons.Outlined.Check,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
-                                    } else null,
-                                    label = {
-                                        Text("${voice.label} · ${voice.persona}")
-                                    }
-                                )
-                            }
-                        }
-
-                        TextButton(onClick = { showAllVoices = !showAllVoices }) {
-                            Text(if (showAllVoices) "Show fewer voices" else "Show all ${OpenAiVoiceCatalog.BUILT_IN_VOICES.size} Realtime voices")
-                        }
-                    }
-                }
-            }
-
-            // Deep Context & Spam Vault + API Key Rotation
-            item {
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Text(
-                            text = "Deep Context & Storage",
-                            style = MaterialTheme.typography.titleSmall
-                        )
-                        Text(
-                            text = buildString {
-                                append("Contacts: ${if (permissions.contactsGranted) "Ready" else "Off"} · ")
-                                append("SMS/Calls: ${if (permissions.smsGranted && permissions.callLogGranted) "Ready" else "Off"} · ")
-                                append("3rd-Party Chat Observer: ${if (permissions.accessibilityEnabled) "Active" else "Optional"}")
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            AssistChip(
-                                onClick = {
-                                    onDismiss()
-                                    onOpenSpamVault()
-                                },
-                                label = { Text("Spam Vault ($spamTotalCount)") }
-                            )
-
-                            if (!permissions.accessibilityEnabled) {
-                                AssistChip(
-                                    onClick = {
-                                        context.startActivity(
-                                            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                        )
-                                    },
-                                    label = { Text("Enable Chat Observer") }
-                                )
-                            }
-                        }
-
+                if (state.showSetupCard) OnboardingCard(
+                    state, onRequestNotifications = { request(Manifest.permission.POST_NOTIFICATIONS) }, onPair = model::pair
+                )
+                if (state.isPairing) TextButton(onClick = model::cancelPairing) { Text("Cancel pairing") }
+                if (state.bannerError != null) Text(state.bannerError, color = colors.error)
+                HorizontalDivider(Modifier.padding(vertical = 14.dp))
+                SectionLabel("Optional access")
+                Text(
+                    "Use contact and activity signals to help filter messages. Conversation detection clears matching alerts when you open a thread.",
+                    style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant
+                )
+                val grants = listOf(
+                    Triple("Contacts", Manifest.permission.READ_CONTACTS, permissions.contactsGranted),
+                    Triple("Texts", Manifest.permission.READ_SMS, permissions.smsGranted),
+                    Triple("Call history", Manifest.permission.READ_CALL_LOG, permissions.callLogGranted),
+                    Triple("Calendar", Manifest.permission.READ_CALENDAR, permissions.calendarGranted)
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    grants.forEach { (name, permission, granted) ->
                         AssistChip(
                             onClick = {
-                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                val clip = clipboard.primaryClip
-                                    ?.takeIf { it.itemCount > 0 }
-                                    ?.getItemAt(0)
-                                    ?.coerceToText(context)
-                                    ?.toString()
-                                    .orEmpty()
-                                onPasteApiKey(clip)
+                                if (granted) context.startActivity(
+                                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+                                ) else request(permission)
                             },
+                            label = { Text(name) },
                             leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Outlined.ContentPaste,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            },
-                            label = {
-                                Text(if (settings.hasApiKey) "Replace API Key from Clipboard" else "Paste API Key from Clipboard")
+                                Icon(if (granted) Icons.Outlined.Check else Icons.Outlined.Add, null, Modifier.size(16.dp))
                             }
                         )
                     }
                 }
-            }
-
-            // Epistemic Trace Audit Viewer
-            item {
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { showAuditTraces = !showAuditTraces }
+                TextButton(onClick = { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }) {
+                    Text("Conversation detection · ${if (permissions.accessibilityEnabled) "On" else "Off"}")
+                }
+                TextButton(onClick = {
+                    context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")))
+                }) { Text("Android app settings") }
+                HorizontalDivider(Modifier.padding(vertical = 12.dp))
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { showAudit = !showAudit },
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Epistemic Reasoning Audit (${recentTraces.size})",
-                                style = MaterialTheme.typography.titleSmall
-                            )
-                            Text(
-                                text = "Pre-decision rationale logs for triage, memory & tool calls",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Icon(
-                            imageVector = if (showAuditTraces) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                            contentDescription = null
-                        )
+                    Text("Recent decisions", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    Icon(if (showAudit) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, null)
+                }
+            }
+            if (showAudit) {
+                if (state.recentTraces.isEmpty()) item { Text("No recent decisions.") }
+                items(state.recentTraces, key = { it.id }) { trace ->
+                    Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("${trace.subsystem} · ${trace.eventType} · ${clockLabel(trace.timestamp)}",
+                            style = MaterialTheme.typography.labelMedium, color = colors.primary)
+                        Text(trace.reasoningRationale, style = MaterialTheme.typography.bodySmall)
+                        Text(trace.decisionPayload, style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            color = colors.onSurfaceVariant)
+                        trace.errorStack?.let { Text(it.take(260), style = MaterialTheme.typography.bodySmall, color = colors.error) }
+                        HorizontalDivider(Modifier.padding(top = 10.dp))
                     }
                 }
             }
-
-            if (showAuditTraces) {
-                items(recentTraces.take(40), key = { it.id }) { trace ->
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Text(
-                                text = "[${trace.subsystem}] ${trace.eventType}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                            Text(
-                                text = trace.reasoningRationale,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = trace.decisionPayload,
-                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            if (!trace.errorStack.isNullOrBlank()) {
-                                Text(
-                                    text = trace.errorStack.take(260),
-                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                                    color = MaterialTheme.colorScheme.error
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            item { Spacer(Modifier.height(28.dp)) }
         }
     }
+    if (unpair) AlertDialog(
+        onDismissRequest = { unpair = false },
+        title = { Text("Unpair this phone?") },
+        text = { Text("Joan will disconnect and stop listening for the wake phrase. Your rules and notification history stay on this phone.") },
+        confirmButton = {
+            Button(onClick = {
+                if (wake) setWake(false)
+                model.unpair()
+                unpair = false
+                onDismiss()
+            }) { Text("Unpair") }
+        },
+        dismissButton = { TextButton(onClick = { unpair = false }) { Text("Cancel") } }
+    )
 }

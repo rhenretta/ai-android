@@ -42,7 +42,6 @@ abstract class AppDatabase : RoomDatabase() {
                     "pixel_agent.db"
                 )
                     .addMigrations(migration1To2)
-                    .fallbackToDestructiveMigration()
                     .addCallback(
                         object : Callback() {
                             override fun onOpen(db: SupportSQLiteDatabase) {

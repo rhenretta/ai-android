@@ -20,6 +20,7 @@
         android:layout_weight="1"
         android:gravity="center_vertical"
         android:orientation="horizontal"
+        android:paddingStart="0dp"
         android:paddingEnd="8dp">
 
         <ImageView
@@ -29,17 +30,29 @@
             android:contentDescription="@null"
             android:src="@drawable/widget_dot_active" />
 
-        <TextView
-            android:id="@+id/widget_status_text"
-            android:layout_width="wrap_content"
+        <LinearLayout
+            android:orientation="vertical"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginStart="10dp"
-            android:ellipsize="end"
-            android:maxLines="1"
-            android:text="All clear"
-            android:textColor="@color/widget_text_primary"
-            android:textSize="14sp"
-            android:textStyle="bold" />
+            android:paddingEnd="0dp"
+            android:paddingStart="10dp">
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:fontFamily="serif"
+                android:text="@string/app_name"
+                android:textColor="@color/widget_text_primary"
+                android:textSize="18sp"/>
+            <TextView
+                android:id="@+id/widget_status_text"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:text="@string/widget_empty"
+                android:textColor="@color/widget_text_secondary"
+                android:textSize="12sp" />
+        </LinearLayout>
     </LinearLayout>
 
     <!-- 48dp Keyboard Shortcut (opens workspace with keyboard immediately focused) -->
@@ -49,11 +62,10 @@
         android:layout_height="48dp"
         android:layout_marginEnd="6dp"
         android:background="@drawable/widget_btn_secondary"
-        android:contentDescription="Type to talk"
+        android:contentDescription="@string/widget_compose"
         android:padding="12dp"
         android:scaleType="centerInside"
-        android:src="@drawable/ic_keyboard"
-        android:tint="@color/widget_btn_secondary_fg" />
+        android:src="@drawable/ic_keyboard" />
 
     <!-- 48dp Synchronous Voice Mic / Hangup Button -->
     <ImageButton
@@ -61,10 +73,9 @@
         android:layout_width="48dp"
         android:layout_height="48dp"
         android:background="@drawable/widget_btn_primary"
-        android:contentDescription="Start synchronous voice chat"
+        android:contentDescription="@string/widget_talk"
         android:padding="12dp"
         android:scaleType="centerInside"
-        android:src="@drawable/ic_mic"
-        android:tint="@color/widget_btn_primary_fg" />
+        android:src="@drawable/ic_mic" />
 
 </LinearLayout>

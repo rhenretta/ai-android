@@ -3,6 +3,9 @@ package com.personal.pixelagent.data.settings
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
+import com.personal.pixelagent.gatekeeper.CapturedNotificationPayload
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import androidx.security.crypto.MasterKey
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -15,14 +18,12 @@ data class PrivateSessionBounds(
 )
 
 data class AgentSettingsSnapshot(
-    val hasApiKey: Boolean,
-    val voiceName: String,
-    val previousVoiceName: String?,
+    val isPaired: Boolean,
+    val joanEndpoint: String,
     val gatekeeperEnabled: Boolean,
     val privateModeActive: Boolean,
     val triageModel: String,
     val triageThinkingLevel: String,
-    val liveVoiceModel: String,
     val lastDegradedError: String?
 )
 
@@ -44,36 +45,28 @@ class SecureSettingsStore internal constructor(
     private val _state = MutableStateFlow(readSnapshot())
     val state: StateFlow<AgentSettingsSnapshot> = _state.asStateFlow()
 
-    fun getApiKeyOrThrow(): String {
-        val key = prefs.getString(KEY_OPENAI_API_KEY, null)?.trim()
-        if (key.isNullOrEmpty()) {
-            throw IllegalStateException("OpenAI API key is not configured. Add OPENAI_API_KEY to .env and run deploy_and_grant_pixel.sh, or paste your key in Setup.")
-        }
-        return key
-    }
+    internal val pairing: String? get() = prefs.getString("joan_pairing", null)
+    val isPaired: Boolean get() = prefs.contains("joan_pairing")
 
-    fun hasApiKey(): Boolean = !prefs.getString(KEY_OPENAI_API_KEY, null)?.trim().isNullOrEmpty()
-
-    fun saveApiKey(apiKey: String) {
-        val trimmed = apiKey.trim()
-        require(trimmed.isNotEmpty()) { "API key cannot be blank." }
-        prefs.edit().putString(KEY_OPENAI_API_KEY, trimmed).remove(KEY_LAST_DEGRADED_ERROR).apply()
+    @Synchronized internal fun savePairing(endpoint: String?, credential: String?) {
+        check(prefs.edit().putString("joan_endpoint", endpoint)
+            .putString("joan_pairing", credential)
+            .apply { if (credential != pairing) remove("joan_picks") }
+            .remove(KEY_LAST_DEGRADED_ERROR).commit()) { "Failed to save pairing." }
         refresh()
     }
 
-    fun getVoiceName(): String = prefs.getString(KEY_VOICE_NAME, DEFAULT_FEMALE_VOICE) ?: DEFAULT_FEMALE_VOICE
+    @Synchronized internal fun pickLibrary(): String? = prefs.getString("joan_picks", null)
 
-    fun setVoiceName(newVoice: String): String {
-        val clean = newVoice.trim()
-        require(clean.isNotEmpty()) { "Voice name cannot be empty." }
-        val previous = getVoiceName()
-        prefs.edit()
-            .putString(KEY_PREVIOUS_VOICE_NAME, previous)
-            .putString(KEY_VOICE_NAME, clean)
-            .apply()
-        refresh()
-        return previous
+    @Synchronized internal fun savePickLibrary(identity: String, data: String): Boolean {
+        if (identity != pairing || isPrivateModeActive()) return false
+        prefs.edit().putString("joan_picks", data).apply()
+        return true
     }
+
+    internal var uncertainRequest: String?
+        get() = prefs.getString("joan_pending", null)
+        set(value) { check(prefs.edit().putString("joan_pending", value).commit()) }
 
     fun isGatekeeperEnabled(): Boolean = prefs.getBoolean(KEY_GATEKEEPER_ENABLED, true)
 
@@ -110,10 +103,6 @@ class SecureSettingsStore internal constructor(
         prefs.edit().putString(KEY_TRIAGE_THINKING_LEVEL, clean).apply()
         refresh()
     }
-
-    fun getChatModel(): String = DEFAULT_CHAT_MODEL
-
-    fun getLiveVoiceModel(): String = prefs.getString(KEY_LIVE_VOICE_MODEL, DEFAULT_LIVE_MODEL) ?: DEFAULT_LIVE_MODEL
 
     fun setLastDegradedError(error: String?) {
         prefs.edit().apply {
@@ -156,39 +145,50 @@ class SecureSettingsStore internal constructor(
         return bounds
     }
 
+    // Commit before canceling a source notification. A superseded worker may
+    // never erase a newer journal entry for the same Android notification key.
+    @Synchronized internal fun stage(payload: CapturedNotificationPayload): Boolean {
+        val key = "pending." + payload.sbnKey
+        return prefs.edit().putString(key, Json.encodeToString(payload)).commit()
+    }
+
+    @Synchronized internal fun finished(source: String, through: Long) {
+        val key = "pending.$source"
+        val pending = prefs.getString(key, null)?.let { Json.decodeFromString<CapturedNotificationPayload>(it) }
+        if (pending != null && pending.postedAt <= through) prefs.edit().remove(key).apply()
+    }
+
+    @Synchronized internal fun pendingNotifications(): List<CapturedNotificationPayload> =
+        prefs.all.mapNotNull { (key, value) ->
+            if (key.startsWith("pending.") && value is String)
+                runCatching { Json.decodeFromString<CapturedNotificationPayload>(value) }.getOrNull()
+            else null
+        }
+
     private fun refresh() {
         _state.value = readSnapshot()
     }
 
     private fun readSnapshot(): AgentSettingsSnapshot = AgentSettingsSnapshot(
-        hasApiKey = hasApiKey(),
-        voiceName = getVoiceName(),
-        previousVoiceName = prefs.getString(KEY_PREVIOUS_VOICE_NAME, null),
+        isPaired = isPaired,
+        joanEndpoint = prefs.getString("joan_endpoint", null).orEmpty(),
         gatekeeperEnabled = isGatekeeperEnabled(),
         privateModeActive = isPrivateModeActive(),
         triageModel = getTriageModel(),
         triageThinkingLevel = getTriageThinkingLevel(),
-        liveVoiceModel = getLiveVoiceModel(),
         lastDegradedError = prefs.getString(KEY_LAST_DEGRADED_ERROR, null)
     )
 
     companion object {
-        const val DEFAULT_FEMALE_VOICE = "marin"
         const val DEFAULT_TRIAGE_MODEL = "gpt-6.1-terra"
         const val LIGHT_TRIAGE_MODEL = "gpt-6-luna"
         const val DEFAULT_TRIAGE_THINKING_LEVEL = "low"
-        const val DEFAULT_CHAT_MODEL = DEFAULT_TRIAGE_MODEL
-        const val DEFAULT_LIVE_MODEL = "gpt-realtime-2.1"
         val SUPPORTED_THINKING_LEVELS = setOf("low", "medium", "high")
 
-        private const val KEY_OPENAI_API_KEY = "openai_api_key"
-        private const val KEY_VOICE_NAME = "openai_voice_name"
-        private const val KEY_PREVIOUS_VOICE_NAME = "openai_previous_voice_name"
         private const val KEY_GATEKEEPER_ENABLED = "gatekeeper_enabled"
         private const val KEY_ZEN_RULE_ID = "zen_rule_id"
         private const val KEY_TRIAGE_MODEL = "openai_triage_model"
         private const val KEY_TRIAGE_THINKING_LEVEL = "triage_thinking_level"
-        private const val KEY_LIVE_VOICE_MODEL = "openai_live_voice_model"
         private const val KEY_LAST_DEGRADED_ERROR = "last_degraded_error"
         private const val KEY_PRIVATE_MODE_ACTIVE = "private_mode_active"
         private const val KEY_PRIVATE_START_TURN_ID = "private_start_turn_id"
