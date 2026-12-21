@@ -11,10 +11,15 @@ import com.personal.pixelagent.gatekeeper.*
 import com.personal.pixelagent.network.*
 import com.personal.pixelagent.observability.TraceLogger
 import com.personal.pixelagent.voice.VoiceSegmenter
+import java.io.IOException
+import java.util.UUID
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 import okhttp3.*
@@ -89,6 +94,240 @@ class JoanIntegrationTest {
         }
         assertTrue(runCatching { MobileIdentity(invitation.host, 443, "bad") }.isFailure)
         assertFalse("interactive" in invitation.hello())
+        assertEquals(JsonPrimitive(1), invitation.hello()["text_search"])
+        assertEquals(JsonPrimitive(1), invitation.hello()["text_probe"])
+    }
+
+    @Test fun homeHistoryIsOffByDefaultAndCannotMoveToAnotherPairing() {
+        val storage = PrivateModeTest.InMemorySharedPreferences()
+        val store = SecureSettingsStore(storage)
+        store.setHomeTextHistory(true)
+        assertFalse(store.state.value.homeTextHistory)
+        store.savePairing("test", "one")
+        assertFalse(store.state.value.homeTextHistory)
+        store.setHomeTextHistory(true)
+        val restarted = SecureSettingsStore(storage)
+        assertNotNull(restarted.homeTextGrant("one"))
+        assertNull(restarted.homeTextGrant("other"))
+        restarted.savePairing("test", "two")
+        assertFalse(restarted.state.value.homeTextHistory)
+        assertNull(restarted.homeTextGrant("one"))
+        assertNull(restarted.homeTextGrant("two"))
+        restarted.setHomeTextHistory(true)
+        restarted.savePairing(null, null)
+        assertFalse(restarted.state.value.homeTextHistory)
+    }
+
+    @Test fun homeSearchChecksGrantBeforeAndAfterLockedPhoneLookup() = runBlocking {
+        val server = MockWebServer()
+        val received = LinkedBlockingQueue<JsonObject>()
+        val http = OkHttpClient()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        lateinit var peer: WebSocket
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                val message = Json.parseToJsonElement(text).jsonObject
+                if (message.string("op") == "auth") {
+                    peer = webSocket
+                    webSocket.send("""{"op":"ready"}""")
+                }
+                received.offer(message)
+            }
+        }))
+        server.start()
+        val identity = MobileIdentity(invitation.host, 443, invitation.pin,
+            device = "pixel", token = "screen", interactive = "user")
+        val prefs = SecureSettingsStore(PrivateModeTest.InMemorySharedPreferences())
+        prefs.savePairing("test", Json.encodeToString(identity))
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val lookups = AtomicInteger()
+        val stub = ContextWrapper(null)
+        val dao = PrivateModeTest.InMemoryAgentDao()
+        val logger = TraceLogger(dao)
+        val actions = ActionIntentCache(dao)
+        val executor = AgentToolExecutor(stub, dao, prefs, MemoryRepository(dao, null, logger),
+            actions, NotificationChannelsManager(stub), logger)
+        var unlocked = false
+        val client = JoanClient(prefs, { _, listener ->
+            http.newWebSocket(Request.Builder().url(server.url("/mobile")).build(), listener)
+        }, scope, { unlocked }, { request ->
+            lookups.incrementAndGet()
+            when (request.string("id")) {
+                "slow" -> { started.complete(Unit); release.await() }
+                "error" -> throw SecurityException("sensitive details")
+            }
+            buildJsonObject { put("status", "ok"); put("body", "private excerpt") }
+        }) { PhoneTools(stub, dao, executor, actions) {} }
+        fun search(id: String) = peer.send(frame("text_search", id) {
+            put("sender", "Maya")
+            put("contact_ref", "")
+            put("day", "today")
+            put("offset", 0)
+            put("count_only", false)
+            put("unread", false)
+            put("resolve_only", false)
+        }.toString())
+        fun next() = checkNotNull(received.poll(4, TimeUnit.SECONDS))
+        fun probe(id: String, enabled: Boolean) {
+            assertTrue(peer.send(frame("text_probe", id).toString()))
+            assertEquals(frame("text_probe_result", id) { put("enabled", enabled) }, next())
+        }
+        fun checkResponse(id: String, status: String) {
+            val response = next()
+            assertEquals("text_search_result", response.string("op"))
+            assertEquals(id, response.string("id"))
+            val result = response.getValue("result").jsonObject
+            assertEquals(status, result.string("status"))
+            if (status == "ok") assertEquals("private excerpt", result.string("body"))
+            else assertEquals(setOf("status"), result.keys)
+        }
+        try {
+            client.ensureConnected()
+            val auth = next()
+            assertEquals("auth", auth.string("op"))
+            assertEquals(JsonPrimitive(1), auth["text_search"])
+            assertEquals(JsonPrimitive(1), auth["text_probe"])
+            withTimeout(3000) { client.status.first { it == "Connected" } }
+            client.setHomeTextHistory(true)
+            peer.send(frame("text_probe", "bad id").toString())
+            peer.send("""{"op":"text_probe","id":123}""")
+            peer.send(frame("text_probe", "extra") { put("sender", "Maya") }.toString())
+            probe("off", false)
+            search("disabled")
+            checkResponse("disabled", "disabled")
+            assertEquals(0, lookups.get())
+            unlocked = true
+            client.setHomeTextHistory(true)
+            unlocked = false
+            prefs.enterPrivateMode(PrivateSessionBounds(0, 0, 0))
+            probe("on", true)
+            peer.send(frame("text_search", "wrong_op") { put("name", "send_notification_quick_reply") }.toString())
+            checkResponse("wrong_op", "unavailable")
+            assertEquals(0, lookups.get())
+            search("slow")
+            withTimeout(3000) { started.await() }
+            probe("busy_probe", true)
+            search("busy")
+            checkResponse("busy", "unavailable")
+            assertEquals(1, lookups.get())
+            val screening = async(Dispatchers.IO) { client.request("triage", id = "screen") }
+            assertEquals("triage", next().string("op"))
+            unlocked = true
+            client.setHomeTextHistory(false)
+            val revoke = next()
+            assertEquals(setOf("op", "id"), revoke.keys)
+            assertEquals("text_access_revoked", revoke.string("op"))
+            assertEquals(revoke.string("id"), UUID.fromString(revoke.string("id")).toString())
+            unlocked = false
+            probe("revoked", false)
+            unlocked = true
+            peer.send(frame("result", "screen") { putJsonObject("result") { put("ok", true) } }.toString())
+            assertEquals(JsonPrimitive(true), withTimeout(3000) { screening.await() }["ok"])
+            client.setHomeTextHistory(false) // Already off. Never duplicate or replay the event.
+            client.setHomeTextHistory(true)
+            unlocked = false
+            release.complete(Unit)
+            checkResponse("slow", "disabled")
+            search("error")
+            checkResponse("error", "unavailable")
+            search("ready")
+            checkResponse("ready", "ok")
+            assertEquals(3, lookups.get())
+            assertTrue(dao.tracesSnapshot().isEmpty())
+            assertTrue(dao.turnsSnapshot().isEmpty())
+        } finally {
+            scope.cancel()
+            http.dispatcher.cancelAll()
+            server.shutdown()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun networkRecoveryReauthenticatesWithoutReplayingInterruptedRequests() = runBlocking {
+        val server = MockWebServer()
+        val http = OkHttpClient()
+        val clock = TestCoroutineScheduler()
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(clock))
+        val received = LinkedBlockingQueue<JsonObject>()
+        repeat(4) {
+            server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    val message = Json.parseToJsonElement(text).jsonObject
+                    if (message.string("op") == "auth") webSocket.send("""{"op":"ready"}""")
+                    received.offer(message)
+                }
+            }))
+        }
+        server.start()
+        val identity = MobileIdentity(invitation.host, 443, invitation.pin, device = "d",
+            token = "screen", interactive = "user")
+        val prefs = SecureSettingsStore(PrivateModeTest.InMemorySharedPreferences())
+        val pairing = Json.encodeToString(identity)
+        prefs.savePairing("test", pairing)
+        prefs.setHomeTextHistory(true)
+        val grant = checkNotNull(prefs.homeTextGrant(pairing))
+        val stub = ContextWrapper(null)
+        val dao = PrivateModeTest.InMemoryAgentDao()
+        val logger = TraceLogger(dao)
+        val actions = ActionIntentCache(dao)
+        val executor = AgentToolExecutor(stub, dao, prefs, MemoryRepository(dao, null, logger),
+            actions, NotificationChannelsManager(stub), logger)
+        var unlocked = true
+        val client = JoanClient(prefs, { _, listener ->
+            http.newWebSocket(Request.Builder().url(server.url("/mobile")).build(), listener)
+        }, scope, { unlocked }, { error("Unexpected search") }) { PhoneTools(stub, dao, executor, actions) {} }
+        fun next() = checkNotNull(received.poll(4, TimeUnit.SECONDS))
+        suspend fun expectConnection(number: Int) {
+            // No time advance. A live network must bypass the retry timer.
+            clock.runCurrent()
+            assertEquals(identity.hello(), next())
+            withTimeout(3000) { client.status.first { it == "Connected" } }
+            assertEquals(number, server.requestCount)
+            assertEquals(grant, prefs.homeTextGrant(pairing))
+        }
+        fun expectOffline(number: Int) {
+            client.ensureConnected()
+            clock.advanceTimeBy(70_000)
+            assertEquals("Offline", client.status.value)
+            assertEquals(number, server.requestCount)
+        }
+        try {
+            client.ensureConnected()
+            expectConnection(1)
+            client.networkAvailable(10)
+            client.networkAvailable(10)
+            client.networkBlocked(10, false)
+            assertEquals("Connected", client.status.value)
+            prefs.uncertainRequest = "once"
+            val interrupted = async(Dispatchers.IO) {
+                runCatching { client.request("chat", id = "once") }.exceptionOrNull()
+            }
+            assertEquals("once", next().string("id"))
+            unlocked = false
+            client.networkAvailable(20)
+            client.networkLost(10)
+            client.networkBlocked(10, true)
+            assertTrue(withTimeout(3000) { interrupted.await() } is IOException)
+            expectConnection(2)
+            client.networkBlocked(20, true)
+            client.networkAvailable(20)
+            expectOffline(2)
+            client.networkBlocked(20, false)
+            client.networkBlocked(20, false)
+            expectConnection(3)
+            client.networkLost(20)
+            client.networkBlocked(20, false)
+            expectOffline(3)
+            client.networkAvailable(30)
+            expectConnection(4)
+            assertEquals("once", prefs.uncertainRequest)
+            assertTrue(received.isEmpty())
+        } finally {
+            scope.cancel()
+            http.dispatcher.cancelAll()
+            server.shutdown()
+        }
     }
 
     @Test fun microphoneTurnsAreBoundedAndQuietIdleProducesNoUtterance() {
@@ -160,7 +399,7 @@ class JoanIntegrationTest {
         var unlocked = true
         val client = JoanClient(prefs, { _, listener ->
             http.newWebSocket(Request.Builder().url(server.url("/mobile")).build(), listener)
-        }, scope, { unlocked }) { PhoneTools(stub, dao, executor, actions) {} }
+        }, scope, { unlocked }, { error("Unexpected text search") }) { PhoneTools(stub, dao, executor, actions) {} }
         suspend fun next() = withContext(Dispatchers.IO) { checkNotNull(received.poll(4, TimeUnit.SECONDS)) }
         try {
             val pairing = async { client.pair(Json.encodeToString(invitation)) }

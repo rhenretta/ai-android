@@ -11,6 +11,7 @@ import com.personal.pixelagent.data.local.ConversationTurnEntity
 import com.personal.pixelagent.data.local.MemoryCategory
 import com.personal.pixelagent.data.local.MemoryEntity
 import com.personal.pixelagent.data.local.NotificationRecordEntity
+import com.personal.pixelagent.data.local.SavedTextAlert
 import com.personal.pixelagent.data.local.ScreenThreadSnapshotEntity
 import com.personal.pixelagent.data.local.SenderEngagementEntity
 import com.personal.pixelagent.data.local.TraceLogEntity
@@ -589,6 +590,16 @@ class PrivateModeTest {
                     }
             }.sortedWith(compareByDescending<NotificationRecordEntity> { it.postedAt }.thenByDescending { it.id })
                 .take(limit))
+
+        override suspend fun savedTextAlerts(start: Long, end: Long, limit: Int) =
+            notifications.filter {
+                it.packageName == "com.google.android.apps.messaging" &&
+                    (it.category == Notification.CATEGORY_MESSAGE || it.latestMessageAt != null) &&
+                    (it.latestMessageAt ?: it.postedAt) in start until end
+            }.sortedByDescending { it.latestMessageAt ?: it.postedAt }.take(limit).map {
+                SavedTextAlert(it.sbnKey, it.sender, it.body, it.threadMessagesJson,
+                    it.postedAt, it.latestMessageAt, it.tier, it.clearedFromDigest)
+            }
 
         override suspend fun getLatestNotificationForKey(key: String): NotificationRecordEntity? =
             notifications.filter { it.sbnKey == key }

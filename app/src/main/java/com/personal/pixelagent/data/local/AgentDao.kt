@@ -48,6 +48,17 @@ data class SavedNotificationUpdate(
     val superseded: List<NotificationRecordEntity>
 )
 
+data class SavedTextAlert(
+    val sbnKey: String,
+    val sender: String,
+    val body: String,
+    val threadMessagesJson: String,
+    val postedAt: Long,
+    val latestMessageAt: Long?,
+    val tier: TriageTier,
+    val clearedFromDigest: Boolean
+)
+
 @Dao
 interface AgentDao {
 
@@ -126,6 +137,19 @@ interface AgentDao {
         ORDER BY postedAt DESC, id DESC LIMIT :limit
     """)
     fun observeNotificationHistory(before: Long, query: String, limit: Int): Flow<List<NotificationRecordEntity>>
+
+    // Include cleared alerts and earlier versions. Spam rows only suppress matching inbox copies.
+    @Query("""
+        SELECT sbnKey, sender, body, threadMessagesJson, postedAt, latestMessageAt, tier, clearedFromDigest
+        FROM notification_records
+        WHERE packageName = 'com.google.android.apps.messaging'
+          AND (category = 'msg' OR latestMessageAt IS NOT NULL)
+          AND COALESCE(latestMessageAt, postedAt) >= :start
+          AND COALESCE(latestMessageAt, postedAt) < :end
+        ORDER BY COALESCE(latestMessageAt, postedAt) DESC, postedAt DESC, id DESC
+        LIMIT :limit
+    """)
+    suspend fun savedTextAlerts(start: Long, end: Long, limit: Int): List<SavedTextAlert>
 
     @Query("SELECT * FROM notification_records WHERE sbnKey = :key ORDER BY postedAt DESC, id DESC LIMIT 1")
     suspend fun getLatestNotificationForKey(key: String): NotificationRecordEntity?

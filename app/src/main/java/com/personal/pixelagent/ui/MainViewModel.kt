@@ -44,13 +44,31 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
 import java.util.UUID
+
+// Local diagnostics never display counts, names, or arbitrary provider text.
+internal fun homeTextAccessSummary(result: JsonObject): String {
+    val sources = result["sources"] as? JsonObject ?: return "Couldn’t check access. Try again."
+    return listOf("sms" to "SMS", "mms" to "MMS", "notifications" to "Saved notifications", "contacts" to "Contacts")
+        .joinToString(" · ") { (key, label) ->
+            val state = when ((sources[key] as? JsonPrimitive)?.content) {
+                "ok" -> "available"
+                "partial" -> "limited"
+                "permission" -> "permission needed"
+                else -> "unavailable"
+            }
+            "$label $state"
+        }
+}
 
 data class PermissionReadinessState(
     val listenerEnabled: Boolean = false,
@@ -366,6 +384,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         _draft.value = "What should I take away from this article you recommended? “${pick.title}” (${pick.source})\n${pick.url}"
         return true
+    }
+
+    fun setHomeTextHistory(enabled: Boolean) = container.joan.setHomeTextHistory(enabled)
+
+    suspend fun checkHomeTextAccess(): String {
+        if (app.getSystemService(KeyguardManager::class.java).isDeviceLocked ||
+            !container.settingsStore.state.value.homeTextHistory) return "Unlock and enable home text history first."
+        val request = buildJsonObject {
+            put("sender", "")
+            put("contact_ref", "")
+            put("day", "today")
+            put("offset", 0)
+            put("count_only", true)
+            put("unread", false)
+            put("resolve_only", false)
+        }
+        return try {
+            withTimeoutOrNull(5_000) {
+                homeTextAccessSummary(withContext(Dispatchers.IO) { container.homeTexts.search(request) })
+            } ?: "Access check timed out. Try again."
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            "Couldn’t check access. Try again."
+        }
     }
 
     fun toggleGatekeeper() {

@@ -20,10 +20,14 @@ import androidx.compose.ui.unit.dp
 import com.personal.pixelagent.data.local.NotificationRecordEntity
 import com.personal.pixelagent.data.local.TriageTier
 import com.personal.pixelagent.data.settings.AgentSettingsSnapshot
+import com.personal.pixelagent.ui.components.HomeTextHistoryControls
 import com.personal.pixelagent.ui.components.NotificationInbox
 import com.personal.pixelagent.ui.theme.JoanTheme
 import com.personal.pixelagent.voice.LiveVoiceSessionState
 import java.io.File
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -41,6 +45,34 @@ class JoanNavigationTest {
     private fun tab(label: String) = compose.onNode(
         hasText(label) and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
     )
+
+    @Test fun homeHistoryCanBeRevokedDuringAnAccessCheckAndOnlyShowsSourceAvailability() {
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        val enabled = mutableStateOf(false)
+        val result = CompletableDeferred<String>()
+        activity.setContent {
+            JoanTheme {
+                Column {
+                    HomeTextHistoryControls(true, enabled.value, { enabled.value = it }) { result.await() }
+                }
+            }
+        }
+        val toggle = compose.onNodeWithContentDescription("Home text history")
+        toggle.assertIsOff().performClick().assertIsOn()
+        compose.onNodeWithText("Check access").performClick()
+        compose.onNodeWithText("Checking this phone…").assertIsDisplayed()
+        toggle.performClick().assertIsOff()
+        val summary = homeTextAccessSummary(Json.parseToJsonElement("""
+            {"count":372,"sender":"hidden","sources":{"sms":"ok","mms":"partial",
+            "contacts":"permission","notifications":"hidden"}}
+        """).jsonObject)
+        assertEquals("SMS available · MMS limited · Saved notifications unavailable · Contacts permission needed", summary)
+        result.complete(summary)
+        compose.onNodeWithText(summary).assertDoesNotExist()
+        toggle.performClick()
+        compose.onNodeWithText("Check access").performClick()
+        compose.onNodeWithText(summary).assertIsDisplayed()
+    }
 
     @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)

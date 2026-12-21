@@ -23,7 +23,7 @@ Joan uses saves, removals, hides and undo actions to improve recommendations. A 
 See the [Jetson companion guide](https://github.com/rhenretta/joan.jetson/blob/master/docs/MOBILE.md) for home readouts, connection checks and automatic firewall updates. The [For You guide](https://github.com/rhenretta/joan.jetson/blob/master/docs/MOBILE_RECOMMENDATIONS.md) explains how Joan identifies interests and ranks articles.
 
 1. Connect the Pixel and the Jetson to the internet. The app accepts only `wss://joan.ciclops.io:443/mobile`. AWS relays the connection to Joan on the Jetson. The app checks the Jetson certificate against the pairing invitation and rejects redirects.
-2. Start pairing from a private terminal. Include `--readouts` to let Joan request unseen items after verifying the speaker at home. Omit that flag to pair without home readouts.
+2. Start pairing from a private terminal. Include `--readouts` to let Joan request unseen items after verifying the speaker at home. Searching text history also requires a separate switch on the phone. Omit the flag to pair without home readouts.
 
    ```sh
    ssh -t joan-jetson 'cd ~/joan.jetson && .venv/bin/python -m joan_os.mobile_pairing pair --readouts'
@@ -50,7 +50,7 @@ In **Settings**, use **Phone rules** to change future screening and **Recent dec
 
 Android can start the original sound before a listener receives the notification. Joan leaves quiet items, calls, alarms, ongoing services and unreadable content alone. For an eligible item, the phone saves it before requesting cancellation and keeps the source app's temporary open and reply actions.
 
-The phone sends the current notification, relevant rules and limited signals such as a starred contact or recent interaction. Raw contact notes, SMS history, call records, calendar titles, screen transcripts and old chat history stay local. Joan can use her configured model provider. Provider processing is separate from the history Joan saves.
+For screening, the phone sends the current notification, relevant rules and limited signals such as a starred contact or recent interaction. It keeps raw contact notes, SMS history, call records, calendar titles, screen transcripts and old chat history out of screening requests. Joan can use her configured model provider. Provider processing is separate from the history Joan saves.
 
 - **Alerts** include direct messages by default, unless they are spam or a matching rule holds them. Android's Do Not Disturb settings apply. Opening a conversation can clear its matching messages when conversation detection is enabled.
 - **Held** collects routine updates quietly. Expand a notification to see the full message, the reason, and correction options. Clearing the digest affects the versions you reviewed.
@@ -59,7 +59,23 @@ The phone sends the current notification, relevant rules and limited signals suc
 - **Sender alerts** can span messaging apps. Ask in Chat, “Alert me when Alex or Taylor messages me in any app.” Check the names and confirm on the phone. Review the rule under **Today → Rules**. The phone matches exact display names locally, including group authors when available. Two people with the same display name both match. More specific app or thread rules still apply. A relationship saved in conversation alone doesn’t create a phone rule.
 - **Replies** require confirmation of the recipient and message. A successful handoff to the source app does not confirm delivery. If the Android action has expired, open the source app. If a conversation request is interrupted, check Chat and the affected device before repeating it. Joan checks an uncertain text request by ID without resending it.
 
-With home readouts enabled, each spoken request needs a fresh match to the enrolled speaker. A recording of the owner could pass that check. Android returns up to 20 unseen items on demand and excludes spam. The Jetson may report the phone unavailable during deep sleep or an outage. It does not schedule a readout for later.
+With home readouts enabled, each new home conversation needs a match to the enrolled speaker. A recording of the owner could pass that check. Android returns up to 20 unseen items on demand and excludes spam. The Jetson may report the phone unavailable during deep sleep or an outage. It does not schedule a readout for later.
+
+## Home text history
+
+To ask the home speaker about earlier texts, use a phone paired for readouts and enroll your voice on the Jetson. On the phone, open **Settings → Optional access** and allow **Texts** for SMS and MMS, and **Contacts** for names. Turn on **Home text history** in **Settings → Conversation**. It starts off, including after an upgrade from a version without this switch. Unpairing or replacing the pairing clears this permission.
+
+Tap **Check access** to test the phone’s local sources. The check shows availability only. It sends nothing to Joan or OpenAI. “Saved notifications available” means the local database is accessible. It cannot verify that every app posts a readable notification.
+
+Ask the home speaker “How many texts did I get today?” or “Read my texts from Maya yesterday.” When Joan asks you to confirm a contact or keep reading, you can say “Yes” without another voice check. Someone nearby could also answer that prompt. A new conversation requires a fresh voice match. The phone searches received SMS, text parts of received MMS and eligible saved message notifications. A recent search covers seven calendar days on the phone. RCS coverage depends on what the phone makes available. Outgoing messages and attachments are excluded. Searches leave read status unchanged.
+
+You can give Joan a first name, surname, saved nickname or part of a name. When Joan has a family clue from her memory, she can check contacts without fetching messages and ask you to confirm. For an uncertain match the phone may return up to three candidate names with contact references. Choose by name or say “the second one.” For identical names, Joan may ask for the last four digits. The phone checks the digits locally.
+
+For a readout the phone sends matching names, times and up to three excerpts at a time to the paired Jetson. OpenAI processes spoken excerpts for speech. A count request returns no message bodies. Joan remembers confirmed family names and relationships in her graph. She keeps phone-specific contact references separately and the phone rechecks them on later searches.
+
+Home lookups work while the phone is locked and independently of Private Mode. Turn off **Home text history** to revoke these lookups. If connected, the phone also asks the home speaker to stop any pending text readout. This cannot recall excerpts already sent. Ordinary unseen notification readouts remain separate.
+
+Joan reconnects when the phone switches networks or Android restores network access. The home speaker can check whether the app is responding and whether **Home text history** is on without opening your messages or contacts. During a lookup the app can keep the processor awake for up to five seconds with the screen off. An interrupted request needs a fresh question.
 
 ## Voice and privacy
 
@@ -67,7 +83,7 @@ Start a voice session with the microphone, widget or **Talk** action. Speak and 
 
 For hands-free use, open **Settings** on the paired phone and enable **Listen for “Hey Joan”**. Allow microphone access and notifications. The phone checks the phrase locally with openWakeWord and an exact Vosk phrase check. The two-second wake buffer stays in memory on the phone. Say “Hey Joan,” wait for a short vibration, then speak your request. Joan returns to listening for the phrase after answering. Tap **Stop** on the ongoing notification to turn listening off. Re-enable it after restarting the phone.
 
-While locked, Joan answers general questions only. Unlock for private details, device actions or any voice request in Private Mode. Locking the phone ends a voice session started while unlocked.
+On the locked phone, Joan answers general questions only. Unlock for private details, device actions or any voice request in Private Mode. Locking the phone ends a voice session started while unlocked.
 
 Enable **Private Mode** in Settings before starting a private conversation. Private turns use temporary context, stay out of shared Chat, and clear on exit. Private Mode does not erase notification records or control the model provider's retention policy.
 

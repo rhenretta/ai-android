@@ -7,6 +7,7 @@ import com.personal.pixelagent.gatekeeper.CapturedNotificationPayload
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import androidx.security.crypto.MasterKey
+import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,7 +25,8 @@ data class AgentSettingsSnapshot(
     val privateModeActive: Boolean,
     val triageModel: String,
     val triageThinkingLevel: String,
-    val lastDegradedError: String?
+    val lastDegradedError: String?,
+    val homeTextHistory: Boolean = false
 )
 
 class SecureSettingsStore internal constructor(
@@ -50,11 +52,31 @@ class SecureSettingsStore internal constructor(
 
     @Synchronized internal fun savePairing(endpoint: String?, credential: String?) {
         check(prefs.edit().putString("joan_endpoint", endpoint)
-            .putString("joan_pairing", credential)
-            .apply { if (credential != pairing) remove("joan_picks") }
+            .apply {
+                // EncryptedSharedPreferences can retain a null value as a present key.
+                if (credential == null) remove("joan_pairing") else putString("joan_pairing", credential)
+                if (credential != pairing) {
+                    remove("joan_picks")
+                    remove(KEY_HOME_TEXT_GRANT)
+                }
+            }
             .remove(KEY_LAST_DEGRADED_ERROR).commit()) { "Failed to save pairing." }
         refresh()
     }
+
+    // A new grant never authorizes a lookup started before revocation, even
+    // if the user switches access back on before the provider responds.
+    @Synchronized internal fun setHomeTextHistory(enabled: Boolean) {
+        if (enabled && pairing == null) return
+        val editor = prefs.edit()
+        if (enabled) editor.putString(KEY_HOME_TEXT_GRANT, UUID.randomUUID().toString())
+        else editor.remove(KEY_HOME_TEXT_GRANT)
+        editor.apply()
+        refresh()
+    }
+
+    @Synchronized internal fun homeTextGrant(identity: String): String? =
+        if (identity == pairing) prefs.getString(KEY_HOME_TEXT_GRANT, null) else null
 
     @Synchronized internal fun pickLibrary(): String? = prefs.getString("joan_picks", null)
 
@@ -173,6 +195,7 @@ class SecureSettingsStore internal constructor(
         isPaired = isPaired,
         joanEndpoint = prefs.getString("joan_endpoint", null).orEmpty(),
         gatekeeperEnabled = isGatekeeperEnabled(),
+        homeTextHistory = prefs.contains(KEY_HOME_TEXT_GRANT),
         privateModeActive = isPrivateModeActive(),
         triageModel = getTriageModel(),
         triageThinkingLevel = getTriageThinkingLevel(),
@@ -186,6 +209,7 @@ class SecureSettingsStore internal constructor(
         val SUPPORTED_THINKING_LEVELS = setOf("low", "medium", "high")
 
         private const val KEY_GATEKEEPER_ENABLED = "gatekeeper_enabled"
+        private const val KEY_HOME_TEXT_GRANT = "joan_home_text_grant"
         private const val KEY_ZEN_RULE_ID = "zen_rule_id"
         private const val KEY_TRIAGE_MODEL = "openai_triage_model"
         private const val KEY_TRIAGE_THINKING_LEVEL = "triage_thinking_level"

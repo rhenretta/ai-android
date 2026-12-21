@@ -2,6 +2,8 @@ package com.personal.pixelagent
 
 import android.app.Application
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import com.personal.pixelagent.agent.AgentToolExecutor
 import com.personal.pixelagent.agent.TextChatOrchestrator
 import com.personal.pixelagent.context.CommunicationContextEngine
@@ -13,6 +15,7 @@ import com.personal.pixelagent.gatekeeper.ActionIntentCache
 import com.personal.pixelagent.gatekeeper.NotificationChannelsManager
 import com.personal.pixelagent.gatekeeper.NotificationTriageEngine
 import com.personal.pixelagent.gatekeeper.ZenModeController
+import com.personal.pixelagent.network.HomeTextSearch
 import com.personal.pixelagent.network.JoanClient
 import com.personal.pixelagent.network.PhoneTools
 import com.personal.pixelagent.ui.RecommendationFeed
@@ -33,9 +36,10 @@ class AppContainer(context: Context, scope: CoroutineScope) {
 
     private val keyguard = appContext.getSystemService(KeyguardManager::class.java)
     private val http = OkHttpClient()
+    internal val homeTexts = HomeTextSearch(appContext, database.agentDao())
     val joan: JoanClient = JoanClient(settingsStore,
         { identity, listener -> identity.connect(http, listener) },
-        scope, { !keyguard.isDeviceLocked }, ::phoneTools)
+        scope, { !keyguard.isDeviceLocked }, homeTexts::search, ::phoneTools)
 
     private fun phoneTools() =
         PhoneTools(appContext, database.agentDao(), toolExecutor, actionIntentCache, triageEngine::clearDigestVersions)
@@ -105,9 +109,12 @@ class AppContainer(context: Context, scope: CoroutineScope) {
             if (settingsStore.isPrivateModeActive()) toolExecutor.exitPrivateModeAndPurge()
             joan.ensureConnected()
         }
-        val connectivity = appContext.getSystemService(android.net.ConnectivityManager::class.java)
-        connectivity.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: android.net.Network) = joan.ensureConnected()
+        val connectivity = appContext.getSystemService(ConnectivityManager::class.java)
+        connectivity.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = joan.networkAvailable(network.networkHandle)
+            override fun onLost(network: Network) = joan.networkLost(network.networkHandle)
+            override fun onBlockedStatusChanged(network: Network, blocked: Boolean) =
+                joan.networkBlocked(network.networkHandle, blocked)
         })
     }
 }

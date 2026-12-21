@@ -18,6 +18,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -27,6 +29,7 @@ import com.personal.pixelagent.gatekeeper.SenderAlerts
 import com.personal.pixelagent.ui.MainUiState
 import com.personal.pixelagent.ui.MainViewModel
 import com.personal.pixelagent.voice.JoanWakeService
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -340,7 +343,35 @@ private fun SwitchRow(
             Text(title, style = MaterialTheme.typography.titleMedium)
             Text(body, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        Switch(checked = checked, onCheckedChange = onToggle, enabled = enabled)
+        Switch(checked = checked, onCheckedChange = onToggle, enabled = enabled,
+            modifier = Modifier.semantics { contentDescription = title })
+    }
+}
+
+@Composable
+internal fun HomeTextHistoryControls(
+    paired: Boolean, enabled: Boolean, onToggle: (Boolean) -> Unit, checkAccess: suspend () -> String
+) {
+    SwitchRow(
+        "Home text history",
+        "After a voice match at home, Joan can look up contacts, texts and saved message notifications, " +
+            "even while locked or in Private Mode. OpenAI processes excerpts for speech. A recording could match your voice.",
+        enabled, enabled = paired, onToggle = onToggle
+    )
+    if (enabled) {
+        val scope = rememberCoroutineScope()
+        var checking by remember { mutableStateOf(false) }
+        var summary by remember { mutableStateOf<String?>(null) }
+        TextButton(enabled = !checking, onClick = {
+            checking = true
+            summary = null
+            scope.launch {
+                try { summary = checkAccess() } finally { checking = false }
+            }
+        }) {
+            Text(if (checking) "Checking this phone…" else "Check access")
+        }
+        summary?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
     }
 }
 
@@ -385,6 +416,8 @@ fun SettingsTraceSheet(
                     wake, enabled = settings.isPaired || wake, onToggle = setWake
                 )
                 wakeError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = colors.error) }
+                HomeTextHistoryControls(settings.isPaired, settings.homeTextHistory,
+                    model::setHomeTextHistory, model::checkHomeTextAccess)
                 HorizontalDivider(Modifier.padding(vertical = 14.dp))
                 SectionLabel("Notifications")
                 SwitchRow(

@@ -22,6 +22,10 @@ import kotlinx.serialization.json.*
 import okhttp3.*
 
 internal const val PAIR_CONFIRM = "Confirm on Jetson · "
+private val READOUT_ID = Regex("[a-zA-Z0-9_-]{1,128}")
+private val TEXT_SEARCH_FIELDS = setOf(
+    "op", "id", "sender", "contact_ref", "day", "offset", "count_only", "unread", "resolve_only"
+)
 
 /** Raised only before a protected request has been sent. */
 internal class DeviceLockedException : IllegalStateException()
@@ -57,6 +61,8 @@ internal class MobileIdentity(
     }
 
     fun hello() = buildJsonObject {
+        put("text_search", 1)
+        put("text_probe", 1)
         if (code.isNotBlank()) {
             put("op", "pair")
             put("code", code)
@@ -118,10 +124,12 @@ class JoanClient internal constructor(
     private val connect: (MobileIdentity, WebSocketListener) -> WebSocket,
     private val scope: CoroutineScope,
     private val unlocked: () -> Boolean,
+    private val searchTexts: suspend (JsonObject) -> JsonObject,
     toolsFactory: () -> PhoneTools
 ) : JoanTransport {
     private val tools by lazy(toolsFactory)
     private val connectionLock = Mutex()
+    private val searchLock = Mutex()
     private val _status = MutableStateFlow(if (settings.isPaired) "Offline" else "Not paired")
     val status: StateFlow<String> get() = _status
     val replyDraft get() = tools.replyDraft
@@ -129,6 +137,8 @@ class JoanClient internal constructor(
 
     @Volatile private var current: Link? = null
     @Volatile var listenerReady = false
+    @Volatile private var networkReady = true
+    private var defaultNetwork: Long? = null
     private var reconnect: Job? = null
     private var failures = 0
 
@@ -138,9 +148,70 @@ class JoanClient internal constructor(
         try { request("private_end") } catch (_: Exception) { link.disconnect() }
     }
 
+    internal fun setHomeTextHistory(enabled: Boolean) {
+        if (enabled && !unlocked()) return
+        // Serialize with the final lookup reply. An excerpt already sent may
+        // still be in speech synthesis, so tell this same live link to stop it.
+        synchronized(settings) {
+            val link = current
+            val revoke = !enabled && link != null && link.ready.isCompleted &&
+                settings.homeTextGrant(Json.encodeToString(link.identity)) != null
+            settings.setHomeTextHistory(enabled)
+            if (revoke && current === link) {
+                link?.socket?.send(frame("text_access_revoked", UUID.randomUUID().toString()).toString())
+            }
+        }
+    }
+
     fun ensureConnected() {
-        if (settings.isPaired && current == null) scope.launch {
+        if (networkReady && settings.isPaired && current == null) scope.launch {
             runCatching { connected() }
+        }
+    }
+
+    // Android delivers these callbacks in order on its connectivity thread.
+    // The first callback can follow a successful startup connection. Only
+    // replace a live socket when its route actually changes or becomes blocked.
+    internal fun networkAvailable(handle: Long) {
+        val previous = defaultNetwork
+        if (previous == handle) return
+        defaultNetwork = handle
+        if (previous != null) current?.disconnect()
+        networkReady = true
+        resetReconnect()
+        ensureConnected()
+    }
+
+    internal fun networkLost(handle: Long) {
+        if (handle != defaultNetwork) return
+        networkBlocked(handle, true)
+        defaultNetwork = null
+    }
+
+    internal fun networkBlocked(handle: Long, blocked: Boolean) {
+        if (handle != defaultNetwork || networkReady == !blocked) return
+        networkReady = !blocked
+        resetReconnect()
+        if (blocked) current?.disconnect() else ensureConnected()
+    }
+
+    @Synchronized
+    private fun resetReconnect() {
+        reconnect?.cancel()
+        reconnect = null
+        failures = 0
+    }
+
+    @Synchronized
+    private fun scheduleReconnect() {
+        if (!networkReady || current != null || !settings.isPaired) return
+        reconnect?.cancel()
+        val wait = 1000L shl failures.coerceAtMost(3)
+        failures++
+        reconnect = scope.launch {
+            delay(wait)
+            // Reauthenticate only. Never replay an interrupted request.
+            ensureConnected()
         }
     }
 
@@ -164,13 +235,14 @@ class JoanClient internal constructor(
             settings.savePairing(null, null)
             settings.uncertainRequest = null
             current?.disconnect()
-            reconnect?.cancel()
+            resetReconnect()
             _status.value = "Not paired"
         }
     }
 
     private suspend fun connected(): Link = withContext(Dispatchers.IO) {
         connectionLock.withLock {
+            if (!networkReady) throw IOException("Network unavailable.")
             current ?: open(Json.decodeFromString<MobileIdentity>(
                 checkNotNull(settings.pairing) { "Pair with Joan first." }
             ))
@@ -186,14 +258,16 @@ class JoanClient internal constructor(
             link.socket = connect(target, link)
             withTimeoutOrNull(if (pairing) 120_000L else 8_000L) { link.ready.await() }
                 ?: throw IOException(if (pairing) "Pairing expired." else "Joan is unavailable.")
-            check(current === link) { "Joan disconnected." }
-            if (pairing) {
-                check(unlocked()) { "Unlock the phone and pair again." }
-                settings.savePairing("${target.host}:${target.port}", Json.encodeToString(link.identity))
-                settings.uncertainRequest = null
+            synchronized(link) {
+                check(current === link) { "Joan disconnected." }
+                if (pairing) {
+                    check(unlocked()) { "Unlock the phone and pair again." }
+                    settings.savePairing("${target.host}:${target.port}", Json.encodeToString(link.identity))
+                    settings.uncertainRequest = null
+                }
+                resetReconnect()
+                _status.value = "Connected"
             }
-            failures = 0
-            _status.value = "Connected"
             return link
         } catch (e: Exception) {
             link.disconnect()
@@ -255,7 +329,60 @@ class JoanClient internal constructor(
         val pending = ConcurrentHashMap<String, Pending>()
 
         override fun onOpen(webSocket: WebSocket, response: Response) {
-            if (current !== this || !webSocket.send(identity.hello().toString())) disconnect()
+            if (current !== this) webSocket.cancel()
+            else if (!webSocket.send(identity.hello().toString())) disconnect()
+        }
+
+        // Verify that the same worker pool can answer while the phone is
+        // locked. A probe checks the grant without opening any providers.
+        private fun textProbe(webSocket: WebSocket, id: String, msg: JsonObject) {
+            if (msg.size != 2 || msg["id"] != JsonPrimitive(id) || !READOUT_ID.matches(id)) return
+            scope.launch(Dispatchers.IO) {
+                synchronized(settings) {
+                    if (current !== this@Link) return@synchronized
+                    val enabled = settings.homeTextGrant(Json.encodeToString(identity)) != null
+                    webSocket.send(frame("text_probe_result", id) { put("enabled", enabled) }.toString())
+                }
+            }
+        }
+
+        // Only the pinned, authenticated home connection can request a lookup.
+        // This read-only path is independent of phone Chat and does not expose
+        // any of its tools to the home speaker, even when the phone is unlocked.
+        private fun textSearch(webSocket: WebSocket, id: String, msg: JsonObject) {
+            if (msg["id"] != JsonPrimitive(id) || !READOUT_ID.matches(id)) return
+            val owner = Json.encodeToString(identity)
+            val grant = settings.homeTextGrant(owner)
+            fun reply(result: JsonObject) = frame("text_search_result", id) { put("result", result) }.toString()
+            val disabled = reply(buildJsonObject { put("status", "disabled") })
+            if (grant == null) {
+                webSocket.send(disabled)
+                return
+            }
+            // Never silently drop an unknown filter or queue another private
+            // lookup behind a stale voice request.
+            val unavailable = reply(buildJsonObject { put("status", "unavailable") })
+            if (msg.keys != TEXT_SEARCH_FIELDS || !searchLock.tryLock()) {
+                webSocket.send(unavailable)
+                return
+            }
+            scope.launch(Dispatchers.IO) {
+                val response = try {
+                    if (current !== this@Link || settings.homeTextGrant(owner) != grant) disabled
+                    else withTimeoutOrNull(5_000) { reply(searchTexts(msg)) } ?: unavailable
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    unavailable
+                } finally {
+                    searchLock.unlock()
+                }
+                synchronized(settings) {
+                    if (current === this@Link) {
+                        webSocket.send(if (settings.homeTextGrant(owner) == grant) response else disabled)
+                    }
+                }
+            }
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
@@ -291,6 +418,8 @@ class JoanClient internal constructor(
                     return
                 }
                 when (op) {
+                    "text_probe" -> textProbe(webSocket, id, msg)
+                    "text_search" -> textSearch(webSocket, id, msg)
                     "review" -> scope.launch {
                         if (!listenerReady) return@launch
                         val items = runCatching { withTimeout(3500) { tools.review() } }.getOrNull() ?: return@launch
@@ -340,15 +469,7 @@ class JoanClient internal constructor(
             pending.clear()
             tools.dismiss()
             _status.value = if (settings.isPaired) "Offline" else "Not paired"
-            if (settings.isPaired && reconnect?.isActive != true) {
-                reconnect = scope.launch {
-                    while (isActive && settings.isPaired && current == null) {
-                        delay((1000L shl failures.coerceAtMost(6)))
-                        failures++
-                        runCatching { connected() }
-                    }
-                }
-            }
+            scheduleReconnect()
         }
     }
 }
