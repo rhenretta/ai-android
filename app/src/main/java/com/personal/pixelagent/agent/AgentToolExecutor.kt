@@ -747,19 +747,6 @@ class AgentToolExecutor(
 
             add(
                 decl(
-                    name = "send_notification_quick_reply",
-                    description = "Proposes a reply to the user for confirmation on the phone. A dispatch does not confirm delivery.",
-                    properties = buildJsonObject {
-                        put("rationale", rationaleProp)
-                        put("notification_id", buildJsonObject { put("type", JsonPrimitive("integer")) })
-                        put("reply_text", buildJsonObject { put("type", JsonPrimitive("string")) })
-                    },
-                    required = listOf("rationale", "notification_id", "reply_text")
-                )
-            )
-
-            add(
-                decl(
                     name = "configure_gatekeeper_mode",
                     description = "Enables or pauses Joan notification triage. Android settings control Do Not Disturb schedules and exceptions.",
                     properties = buildJsonObject {

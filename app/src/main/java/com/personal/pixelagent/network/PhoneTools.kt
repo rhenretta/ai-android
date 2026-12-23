@@ -2,9 +2,7 @@ package com.personal.pixelagent.network
 
 import com.personal.pixelagent.agent.AgentToolExecutor
 import com.personal.pixelagent.data.local.*
-import com.personal.pixelagent.gatekeeper.ActionIntentCache
 import com.personal.pixelagent.gatekeeper.SenderAlerts
-import android.content.Context
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -69,10 +67,8 @@ internal fun reviewItems(records: List<NotificationRecordEntity>) = buildJsonArr
 
 /** Home review can read a snapshot only. All writes require a live, unlocked phone turn. */
 class PhoneTools(
-    private val context: Context,
     private val dao: AgentDao,
     private val executor: AgentToolExecutor,
-    private val actions: ActionIntentCache,
     private val clearDigest: suspend (Map<Long, Long>) -> Unit
 ) {
     private val draft = MutableStateFlow<ReplyDraft?>(null)
@@ -81,7 +77,7 @@ class PhoneTools(
     @Volatile private var decision: CompletableDeferred<Boolean>? = null
     private val allowed = setOf("query_notifications", "list_memories", "update_memory", "delete_memory",
         "remember_preference_or_fact", "reclassify_or_rescue_notification", "clear_digest_summary",
-        "send_notification_quick_reply", "configure_gatekeeper_mode")
+        "configure_gatekeeper_mode")
     val schemas by lazy {
         JsonArray(executor.buildFunctionToolsJson().filter { it.jsonObject.string("name") in allowed } + senderAlertSchema)
     }
@@ -142,7 +138,6 @@ class PhoneTools(
             val record = args.string("notification_id").toLongOrNull()?.let { dao.getNotificationById(it) }
             val memory = args.string("memory_id").toLongOrNull()?.let { dao.getMemoryById(it) }
             val digest = if (name == "clear_digest_summary") dao.getActiveDigestItems() else emptyList()
-            val isReply = name == "send_notification_quick_reply"
             val change = when (name) {
                 "remember_preference_or_fact" -> "Save rule" to args.string("memory_statement")
                 "update_memory" -> "Edit rule" to
@@ -153,23 +148,17 @@ class PhoneTools(
                     if (args.string("gatekeeper_enabled") == "true") "Resume" else "Pause"
                 "reclassify_or_rescue_notification" -> "Change notification" to
                     "${requireNotNull(record).title} → ${args.string("new_tier")}"
-                "send_notification_quick_reply" ->
-                    requireNotNull(record).sender.ifBlank { record.title } to args.string("reply_text")
                 else -> return toolError("Unavailable action.")
             }
             if (change.second.isBlank()) return toolError("Nothing to confirm.")
             val proposal = if (senderAlert) {
                 ReplyDraft(id, "Alert across apps?", "Joan",
                     change.second + "\n\nJoan matches exact sender names, including in group chats that identify the author. People with the same display name will match too.", false)
-            } else ReplyDraft(id, change.first, record?.appName ?: "Joan", change.second, isReply)
+            } else ReplyDraft(id, change.first, record?.appName ?: "Joan", change.second, false)
             if (!valid() || !confirm(proposal) || !valid()) return toolError("Action was not confirmed.")
             if (record != null && dao.getNotificationById(record.id) != record ||
                 memory != null && dao.getMemoryById(memory.id) != memory || !valid()
             ) return toolError("This item changed. Review it again.")
-            if (isReply) {
-                actions.sendQuickReplyOrThrow(context, requireNotNull(record).id, change.second)
-                return buildJsonObject { put("ok", true); put("status", "Dispatched. Delivery unconfirmed.") }
-            }
             if (name == "clear_digest_summary") {
                 clearDigest(digest.associate { it.id to it.postedAt })
                 return buildJsonObject { put("ok", true) }

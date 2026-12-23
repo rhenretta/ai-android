@@ -8,15 +8,20 @@ internal class VoiceSegmenter {
     private val prefix = ArrayDeque<ByteArray>()
     private val audio = ByteArrayOutputStream()
     private var loud = 0
+    private var spoken = 0
     private var quiet = 0
     private var noise = 100.0
     private var idle = 0
+    private var discardingTail = false
+    var lastTruncated = false
+        private set
 
     fun reset() {
         prefix.clear()
         audio.reset()
         idle = 0
         loud = 0
+        spoken = 0
         quiet = 0
     }
 
@@ -28,6 +33,16 @@ internal class VoiceSegmenter {
         }
         val rms = sqrt(sum / (samples.size / 2).coerceAtLeast(1))
         val speech = rms > maxOf(if (playing) 1350.0 else 350.0, noise * 3.0)
+        // A clipped request can continue with words that sound like another
+        // command. Wait for a real pause before accepting a new utterance.
+        if (discardingTail) {
+            quiet = if (speech) 0 else quiet + 1
+            if (quiet >= SHORT_END) {
+                discardingTail = false
+                quiet = 0
+            }
+            return null
+        }
         if (audio.size() == 0) {
             if (prefix.size >= 5) prefix.removeFirst()
             prefix.add(samples)
@@ -39,12 +54,30 @@ internal class VoiceSegmenter {
             }
             prefix.forEach { audio.write(it) }
             prefix.clear()
+            spoken = loud
             onSpeech()
         } else {
             audio.write(samples)
+            if (speech) spoken++
             quiet = if (speech) 0 else quiet + 1
         }
-        if (quiet < 7 && audio.size() < 24 * 48_000) return null
-        return audio.toByteArray().also { reset() }
+
+        // Use identical timing in practice and conversation. A short “yes”
+        // can finish quickly. Give longer dictation room for a natural pause.
+        val endpoint = if (spoken >= 6) DICTATION_END else SHORT_END
+        if (quiet < endpoint && audio.size() < 24 * 48_000) return null
+        lastTruncated = quiet < endpoint
+        discardingTail = lastTruncated
+        // Keep interior pauses exactly as spoken. Don't add the extra end wait
+        // to the audio sent to the verifier or the speech recognizer.
+        val clip = audio.toByteArray()
+        val extra = (quiet - SHORT_END).coerceAtLeast(0) * samples.size
+        reset()
+        return if (extra == 0) clip else clip.copyOf(clip.size - extra)
+    }
+
+    private companion object {
+        const val SHORT_END = 7
+        const val DICTATION_END = 16
     }
 }

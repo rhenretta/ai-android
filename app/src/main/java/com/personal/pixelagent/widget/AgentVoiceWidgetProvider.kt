@@ -123,7 +123,7 @@ class AgentVoiceWidgetProvider : AppWidgetProvider() {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(MainActivity.EXTRA_OPEN_DIGEST, digestCount > 0)
         }
-        val openWorkspacePending = NotificationChannelsManager.createBackgroundAllowedActivityPendingIntent(
+        val openWorkspacePending = NotificationChannelsManager.activityForTap(
             context,
             201,
             openWorkspaceIntent
@@ -133,7 +133,7 @@ class AgentVoiceWidgetProvider : AppWidgetProvider() {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(MainActivity.EXTRA_FOCUS_KEYBOARD, true)
         }
-        val focusKeyboardPending = NotificationChannelsManager.createBackgroundAllowedActivityPendingIntent(
+        val focusKeyboardPending = NotificationChannelsManager.activityForTap(
             context,
             202,
             focusKeyboardIntent
@@ -153,7 +153,7 @@ class AgentVoiceWidgetProvider : AppWidgetProvider() {
             val startVoiceSheetIntent = Intent(context, VoiceOverlayActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             }
-            NotificationChannelsManager.createBackgroundAllowedActivityPendingIntent(
+            NotificationChannelsManager.activityForTap(
                 context,
                 204,
                 startVoiceSheetIntent

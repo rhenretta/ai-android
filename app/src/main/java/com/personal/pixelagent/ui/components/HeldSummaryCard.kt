@@ -34,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
+import com.personal.pixelagent.ui.SensitiveContent
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -181,7 +182,9 @@ internal fun NotificationInbox(
     }
     val versions = clear
     if (purge || versions != null) {
+        SensitiveContent()
         AlertDialog(
+            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
             onDismissRequest = { purge = false; clear = null },
             title = { Text(when {
                 purge -> "Delete all spam?"
@@ -350,6 +353,7 @@ private fun NotificationRow(
 ) {
     val colors = MaterialTheme.colorScheme
     val isMessage = record.category == Notification.CATEGORY_MESSAGE || record.shortcutId != null
+    SensitiveContent(isMessage || record.category == Notification.CATEGORY_EMAIL || record.threadMessagesJson != "[]")
     val (fill, ink) = when {
         record.alerted -> colors.primary to colors.onPrimary
         isMessage -> colors.primaryContainer to colors.primary
@@ -421,6 +425,7 @@ internal fun notificationRule(record: NotificationRecordEntity, action: String):
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun NotificationDetails(id: Long, state: MainUiState, model: MainViewModel, back: () -> Unit) {
+    SensitiveContent()
     val details = remember(id, model) { model.notification(id) }
     val rows: List<NotificationRecordEntity>? = key(id) { details.collectAsStateWithLifecycle(initialValue = null).value }
     val record = rows?.singleOrNull()
@@ -509,6 +514,7 @@ fun NotificationDetails(id: Long, state: MainUiState, model: MainViewModel, back
         Spacer(Modifier.height(12.dp))
         if (rule != null) {
             AlertDialog(
+                properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
                 onDismissRequest = { rule = null }, title = { Text("Save a rule") },
                 text = {
                     Column {

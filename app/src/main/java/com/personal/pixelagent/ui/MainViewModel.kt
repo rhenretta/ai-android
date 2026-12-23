@@ -8,6 +8,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.personal.pixelagent.PixelAgentApp
+import com.personal.pixelagent.agent.ResearchInterrupted
 import com.personal.pixelagent.context.ActiveScreenContextService
 import com.personal.pixelagent.context.CommunicationContextEngine
 import com.personal.pixelagent.data.local.ConversationTurnEntity
@@ -77,6 +78,7 @@ data class PermissionReadinessState(
     val notificationsGranted: Boolean = false,
     val contactsGranted: Boolean = false,
     val smsGranted: Boolean = false,
+    val sendSmsGranted: Boolean = false,
     val callLogGranted: Boolean = false,
     val calendarGranted: Boolean = false
 ) {
@@ -171,7 +173,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         // The voice overlay can exit Private Mode while this activity is stopped.
         viewModelScope.launch {
-            container.settingsStore.state.map { it.privateModeActive }.distinctUntilChanged().drop(1).collect {
+            container.settingsStore.state.map { it.privateModeActive to it.isPaired }.distinctUntilChanged().drop(1).collect {
                 _draft.value = ""
                 transientFlags.update { it.copy(bannerError = null) }
             }
@@ -333,7 +335,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (wasPrivate == container.settingsStore.isPrivateModeActive()) _draft.compareAndSet("", text)
+                if (e !is ResearchInterrupted && container.settingsStore.isPaired &&
+                    wasPrivate == container.settingsStore.isPrivateModeActive())
+                    _draft.compareAndSet("", text)
                 if (e !is DeviceLockedException) reportError(e.message ?: "Joan hasn’t confirmed this message.")
             } finally {
                 transientFlags.update { it.copy(isSendingText = false) }
@@ -384,6 +388,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         _draft.value = "What should I take away from this article you recommended? “${pick.title}” (${pick.source})\n${pick.url}"
         return true
+    }
+
+    fun setWebsiteRequests(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) { container.websites.setEnabled(enabled) }
     }
 
     fun setHomeTextHistory(enabled: Boolean) = container.joan.setHomeTextHistory(enabled)
@@ -664,6 +672,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             notificationsGranted = granted(Manifest.permission.POST_NOTIFICATIONS),
             contactsGranted = granted(Manifest.permission.READ_CONTACTS),
             smsGranted = granted(Manifest.permission.READ_SMS),
+            sendSmsGranted = granted(Manifest.permission.SEND_SMS),
             callLogGranted = granted(Manifest.permission.READ_CALL_LOG),
             calendarGranted = granted(Manifest.permission.READ_CALENDAR)
         )

@@ -33,6 +33,7 @@ class ActiveScreenContextService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val pkg = event?.packageName?.toString() ?: return
         val app = applicationContext as? PixelAgentApp ?: return
+        if (!app.container.settingsStore.isPaired) return
 
         // Update foreground app tracking on genuine window switches (ignore background status-bar clock ticks)
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
@@ -73,7 +74,7 @@ class ActiveScreenContextService : AccessibilityService() {
     }
 
     private suspend fun captureActiveWindowSnapshot(app: PixelAgentApp, expectedPkg: String) {
-        if (app.container.settingsStore.isPrivateModeActive()) return
+        if (!app.container.settingsStore.isPaired || app.container.settingsStore.isPrivateModeActive()) return
         val parsed = extractActiveWindowData(expectedPkg) ?: return
         if (parsed.distinctLines.size < 2) return
 
@@ -91,7 +92,7 @@ class ActiveScreenContextService : AccessibilityService() {
             parsed.packageName
         }
 
-        if (app.container.settingsStore.isPrivateModeActive()) return
+        if (!app.container.settingsStore.isPaired || app.container.settingsStore.isPrivateModeActive()) return
         val threadKey = "${parsed.packageName}|${headerTitle.lowercase()}"
         app.container.database.agentDao().upsertScreenThreadSnapshot(
             ScreenThreadSnapshotEntity(

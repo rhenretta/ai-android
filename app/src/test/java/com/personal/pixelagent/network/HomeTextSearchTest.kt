@@ -8,6 +8,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
+import okio.ByteString.Companion.toByteString
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -39,6 +40,7 @@ class HomeTextSearchTest {
         start + seconds * 1000L + 300, start + seconds * 1000L, if (spam) TriageTier.SPAM else TriageTier.URGENT, cleared)
 
     private open inner class Sources : TextSources {
+        override fun policySecret() = ByteArray(32) { 42 }.toByteString()
         var people = listOf(alex)
         var inbox = emptyList<ReceivedText>()
         var multimedia = emptyList<ReceivedText>()
@@ -51,6 +53,235 @@ class HomeTextSearchTest {
     }
     private fun JsonObject.bodies() = getValue("items").jsonArray.map { it.jsonObject.string("body") }
     private fun JsonObject.choices() = this["candidates"]?.jsonArray.orEmpty().map { it.jsonObject }
+    private fun JsonObject.withFlag(name: String, value: JsonElement = JsonPrimitive(true)) =
+        JsonObject(this + (name to value))
+
+    @Test fun imageRulesSurviveRenamesAndAnyUnchangedDirectoryIdentity() = runTest {
+        val data = Sources()
+        fun JsonObject.tags() = getValue("image_policy_refs").jsonArray.map { it.jsonPrimitive.content }
+        val original = data.search(input(resolve = true))
+        val keys = original.tags()
+        assertEquals(2, keys.distinct().size)
+        assertTrue(keys.all { it.matches(Regex("[0-9a-f]{64}")) })
+        assertFalse(original.toString().contains("local-key"))
+        assertFalse(original.toString().contains("+12025550101"))
+        val renamed = TextContact("local-key", "Casey Lane", alex.phones)
+        data.people = listOf(renamed)
+        val discovery = data.search(input("Casey").withFlag("summary").withFlag("image_candidates"))
+        assertNotEquals(original.string("contact_ref"), discovery.string("contact_ref"))
+        assertEquals(keys, discovery.tags())
+        val byPhone = TextContact("new", "Different", mutableSetOf("12025550101"))
+        val byContact = TextContact("local-key", "Different", mutableSetOf("+12025550103"))
+        val secret = data.policySecret()
+        for (other in listOf(byPhone, byContact)) {
+            assertEquals(1, keys.intersect(other.imagePolicyRefs(secret).toSet()).size)
+        }
+        assertTrue(keys.intersect(renamed.imagePolicyRefs(ByteArray(32) { 57 }.toByteString()).toSet()).isEmpty())
+        assertFalse("image_policy_refs" in data.search(input("Casey")))
+        assertFalse("image_policy_refs" in data.search(input("Casey").withFlag("summary")))
+        assertFalse("image_policy_refs" in data.search(input("Mystery", resolve = true)))
+    }
+
+    @Test fun tooManyPolicyIdentitiesOrMissingSecretNeverYieldAnIncompleteList() = runTest {
+        val data = Sources().apply {
+            people = listOf(TextContact("key", "Taylor", (1..64).mapTo(mutableSetOf()) { "+120255501$it" }))
+        }
+        for (bad in listOf(data.search(input("Taylor", resolve = true)),
+                data.search(input("Taylor").withFlag("thread").withFlag("image_candidates")),
+                object : Sources() { override fun policySecret() = error("missing") }.search(input(resolve = true)))) {
+            assertEquals("unavailable", bad.string("status"))
+            assertTrue(bad.bodies().isEmpty())
+            assertFalse("image_policy_refs" in bad)
+        }
+    }
+
+    @Test fun validateRecapRequestsBeforeAnyProviderLookup() {
+        val incomplete = listOf(input(count = true), input(resolve = true), input(offset = 1))
+        for (flag in listOf("summary", "thread")) {
+            for (bad in incomplete) assertNull(TextQuery.parse(bad.withFlag(flag), zone))
+            for (bad in listOf(JsonNull, JsonPrimitive("true"), JsonPrimitive(1))) {
+                assertNull(TextQuery.parse(input().withFlag(flag, bad), zone))
+            }
+        }
+        for (bad in listOf(input(""), input(unread = true), input().withFlag("summary"))) {
+            assertNull(TextQuery.parse(bad.withFlag("thread"), zone))
+        }
+        assertTrue(query(input("", alex.ref).withFlag("thread")).thread)
+        assertTrue(query(input("", unread = true).withFlag("summary")).summary)
+        assertFalse(query(input().withFlag("summary").withFlag("thread", JsonPrimitive(false))).thread)
+        for (invalid in incomplete + listOf(input(""), input( "Alex", unread = true).withFlag("thread"))) {
+            assertNull(TextQuery.parse(invalid.withFlag("summary").withFlag("image_context"), zone))
+        }
+        assertNull(TextQuery.parse(input().withFlag("image_context"), zone))
+        assertNull(TextQuery.parse(input().withFlag("thread").withFlag("image_context", JsonPrimitive("true")), zone))
+        assertTrue(query(input(unread = true).withFlag("summary").withFlag("image_context")).imageContext)
+        assertTrue(query(input("", alex.ref).withFlag("thread").withFlag("image_context")).imageContext)
+        val picture = input(alex.name, alex.ref).withFlag("summary").withFlag("image_context")
+        val requested = picture.withFlag("image_input").withFlag("image_ref", JsonPrimitive("a".repeat(64)))
+        assertTrue(query(requested).imageInput)
+        assertTrue(query(picture.withFlag("image_candidates")).imageCandidates)
+        assertNull(TextQuery.parse(requested.withFlag("image_candidates"), zone))
+        assertNull(TextQuery.parse(picture.withFlag("image_input"), zone))
+        assertNull(TextQuery.parse(picture.withFlag("image_ref", JsonPrimitive("a".repeat(64))), zone))
+        assertNull(TextQuery.parse(requested.withFlag("contact_ref", JsonPrimitive("")), zone))
+        assertNull(TextQuery.parse(requested.withFlag("image_context", JsonPrimitive(false)), zone))
+        assertNull(TextQuery.parse(requested.withFlag("image_ref", JsonPrimitive("bad")), zone))
+        assertFalse(query(picture).imageInput)
+        assertNull(TextQuery.parse(picture.withFlag("image_input", JsonPrimitive("true")), zone))
+        assertNull(TextQuery.parse(input().withFlag("thread").withFlag("image_input"), zone))
+        for (bad in incomplete + listOf(input(""))) {
+            assertNull(TextQuery.parse(bad.withFlag("summary").withFlag("image_context").withFlag("image_input"), zone))
+            assertNull(TextQuery.parse(bad.withFlag("summary").withFlag("image_candidates"), zone))
+        }
+    }
+
+    @Test fun noOlderPhotoOrLocalDescriptionsWhenTheRequestedPictureIsUnavailable() = runTest {
+        val latest = PhotoSource.Mms(12)
+        val older = PhotoSource.Mms(11)
+        val request = input(alex.name, alex.ref).withFlag("summary").withFlag("image_context")
+        var calls = 0
+        val data = object : Sources() {
+            override suspend fun photos(verified: List<PhotoSource>): Map<PhotoSource, List<MessagePhoto>> {
+                val denied = MessagePhoto(jpeg = { calls++; throw SecurityException("private details") },
+                    describe = { throw AssertionError("No local analysis expected") })
+                val forbidden = MessagePhoto(jpeg = { throw AssertionError("Must not substitute older media") },
+                    describe = { throw AssertionError("No local analysis expected") })
+                return mapOf(latest to listOf(denied), older to listOf(forbidden))
+            }
+        }
+        data.multimedia = listOf(message("", 3).copy(photoSource = latest),
+            message("", 2).copy(photoSource = older))
+        data.inbox = listOf(message("nearby", 5))
+        val discovered = data.search(request.withFlag("image_candidates"))
+        assertEquals(0, calls)
+        val imageRef = discovered.getValue("items").jsonArray[1].jsonObject.getValue("image_ref")
+        val result = data.search(request.withFlag("image_input").withFlag("image_ref", imageRef))
+        assertEquals(1, calls)
+        assertEquals(listOf("nearby", "", ""), result.bodies())
+        assertEquals(JsonPrimitive(true), result["partial"])
+        assertFalse(result.toString().contains("private details"))
+        assertFalse(result.toString().contains("image_jpeg"))
+        assertEquals(JsonPrimitive(""), result.getValue("items").jsonArray[1].jsonObject["image_context"])
+    }
+
+    @Test fun exactImageSelectionIsBoundToContactMessageAndAttachmentEvenWhenTheOrderChanges() = runTest {
+        val old = PhotoSource.Mms(3)
+        val later = PhotoSource.Mms(10)
+        val opened = mutableListOf<String>()
+        var id = "selected part"
+        val data = object : Sources() {
+            override suspend fun photos(verified: List<PhotoSource>): Map<PhotoSource, List<MessagePhoto>> {
+                fun item(key: String) = MessagePhoto(key, jpeg = { opened.add(key); "/9j/2Q==" },
+                    describe = { throw AssertionError("Discovery must not read an image") })
+                return mapOf(old to listOf(item(id)), later to listOf(item("newest")))
+            }
+        }
+        data.inbox = List(54) { message("text$it", it) }
+        data.multimedia = listOf(message("", 3).copy(photoSource = old))
+        val request = input(alex.name, alex.ref).withFlag("summary")
+        val candidates = request.withFlag("image_candidates")
+        assertFalse(data.search(candidates).toString().contains("image_ref"))
+        val discovery = data.search(candidates.withFlag("image_context"))
+        assertTrue(opened.isEmpty())
+        assertFalse(discovery.toString().contains("image_context"))
+        assertFalse(discovery.toString().contains("selected part"))
+        val ref = discovery.getValue("items").jsonArray.map { it.jsonObject }
+            .single { it.string("body") == "" }.getValue("image_ref")
+        assertTrue(ref.jsonPrimitive.content.matches(Regex("[0-9a-f]{64}")))
+        val selected = request.withFlag("image_context").withFlag("image_input").withFlag("image_ref", ref)
+        data.multimedia += message("new picture", 61).copy(photoSource = later)
+        val result = data.search(selected)
+        assertFalse("image_policy_refs" in result)
+        val returned = result.getValue("items").jsonArray.map { it.jsonObject }.single { "image_jpeg" in it }
+        assertEquals(ref, returned["image_ref"])
+        assertEquals("", returned.string("body"))
+        assertEquals(listOf("selected part"), opened)
+        assertFalse(data.search(selected.withFlag("unread")).toString().contains("image_jpeg"))
+        assertFalse(data.search(selected.withFlag("sender", JsonPrimitive("Somebody else"))).toString().contains("image_jpeg"))
+        id = "replaced part"
+        assertFalse(data.search(selected).toString().contains("image_jpeg"))
+        data.multimedia = data.multimedia.drop(1)
+        assertFalse(data.search(selected).toString().contains("image_jpeg"))
+        assertEquals(listOf("selected part"), opened)
+    }
+
+    @Test fun latestPhotoStaysWithNearbyMessagesAndExcludesOtherContactsAndDates() = runTest {
+        val attachment = PhotoSource.Mms(12)
+        var calls = 0
+        val data = object : Sources() {
+            override suspend fun photos(verified: List<PhotoSource>): Map<PhotoSource, List<MessagePhoto>> {
+                assertEquals(listOf(attachment), verified)
+                calls++
+                return mapOf(attachment to listOf(MessagePhoto { "x".repeat(501) }))
+            }
+        }
+        data.inbox = List(70) { message("text$it", it) }
+        data.multimedia = listOf(message("", 20).copy(photoSource = attachment),
+            message("", 40, sender = "+12025550102").copy(photoSource = PhotoSource.Mms(13)),
+            message("", -1).copy(photoSource = PhotoSource.Mms(14)),
+            message("", 30).copy(outgoing = true, photoSource = PhotoSource.Mms(15)))
+        val incoming = input().withFlag("summary")
+        assertEquals(30, data.search(incoming).bodies().size)
+        assertEquals(0, calls)
+        val result = data.search(incoming.withFlag("image_context"))
+        assertEquals(1, calls)
+        assertEquals("71", result.string("total"))
+        assertEquals(30, result.bodies().size)
+        assertTrue(result.bodies().containsAll(listOf("text21", "", "text19")))
+        val photo = result.getValue("items").jsonArray.map { it.jsonObject }.single { it.string("body") == "" }
+        assertEquals(480, photo.string("image_context").length)
+    }
+
+    @Test fun incomingSummaryKeepsUnreadFiltersWhileThreadRequiresAUniquePeer() = runTest {
+        val data = Sources().apply {
+            inbox = List(7) { message("in$it", seconds = it, unread = it > 1) } +
+                message("out", 10).copy(outgoing = true) +
+                message("other", 11, sender = "+12025550102").copy(outgoing = true)
+        }
+        val summary = data.search(input(unread = true).withFlag("summary"))
+        assertEquals(listOf("in6", "in5", "in4", "in3", "in2"), summary.bodies())
+        assertTrue(summary.getValue("items").jsonArray.none { "outgoing" in it.jsonObject })
+        val ordinary = data.search()
+        assertEquals("7", ordinary.string("total"))
+        assertEquals(listOf("in6", "in5", "in4"), ordinary.bodies())
+        assertEquals("out", data.search(input().withFlag("thread")).bodies().first())
+        data.people += TextContact("other", "Alex Jones", mutableSetOf("+12025550102"))
+        val ambiguous = data.search(input().withFlag("thread"))
+        assertEquals("ambiguous", ambiguous.string("status"))
+        assertTrue(ambiguous.bodies().isEmpty())
+        assertFalse(ambiguous.toString().contains("other"))
+    }
+
+    @Test fun receivedNotificationNeverCancelsAnIdenticalSentBodyOrJoinsWrongThread() = runTest {
+        val data = Sources().apply {
+            inbox = listOf(message("yes", 7).copy(outgoing = true))
+            notices = listOf(notice("yes", 7), notice("no", 8).copy(sender = "Family"),
+                notice("mine", 9, name = "Me/User"), notice("them", 10).copy(
+                    threadMessagesJson = """["Other: hello","Alex Bell: them"]"""))
+        }
+        val result = data.search(input().withFlag("thread"))
+        assertEquals(listOf("yes", "yes"), result.bodies())
+        assertEquals(setOf(true, false), result.getValue("items").jsonArray.map {
+            it.jsonObject.getValue("outgoing").jsonPrimitive.boolean
+        }.toSet())
+    }
+
+    @Test fun threadAndSummaryBoundBothCountAndBodySizeAndIndicatePartialCoverage() = runTest {
+        for (mode in listOf("thread", "summary")) {
+            val data = Sources().apply { inbox = List(32) { message("item$it", it) } }
+            val request = input().withFlag(mode)
+            val result = data.search(request)
+            assertEquals("32", result.string("total"))
+            assertEquals((31 downTo 2).map { "item$it" }, result.bodies())
+            assertEquals("true", result.string("truncated"))
+            assertEquals("true", result.string("partial"))
+            data.inbox = listOf(message("a".repeat(498) + "🌻!"))
+            val long = data.search(request)
+            assertEquals("true", long.string("partial"))
+            assertEquals("true", long.string("truncated"))
+            assertEquals("a".repeat(498) + "…", long.bodies().single())
+        }
+    }
 
     @Test fun localDayIncludesMidnightNotNextDayAndHandlesBothClockChanges() = runTest {
         assertEquals(23 * 3600_000L, query().end - start)

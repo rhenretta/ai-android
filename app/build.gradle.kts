@@ -6,17 +6,23 @@ plugins {
     id("com.google.devtools.ksp")
 }
 
+// The public app configuration is local to the distribution. A source-only
+// checkout still builds a companion with ordinary WebSocket reconnects.
+if (file("google-services.json").isFile) {
+    apply(plugin = "com.google.gms.google-services")
+}
+
 android {
     namespace = "com.personal.pixelagent"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.personal.pixelagent"
         minSdk = 33
-        targetSdk = 34
+        targetSdk = 35
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
-        versionCode = 14
-        versionName = "2.5.1"
+        versionCode = 33
+        versionName = "2.9.6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -51,6 +57,10 @@ android {
     }
 
     packaging {
+        // Joan distributes a single signed APK. Compress bytecode and both ABIs
+        // for transfer and let Android extract the matching libraries at install.
+        dex.useLegacyPackaging = true
+        jniLibs.useLegacyPackaging = true
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
@@ -58,6 +68,13 @@ android {
 }
 
 dependencies {
+    implementation("com.google.firebase:firebase-messaging:25.0.1")
+    implementation("androidx.work:work-runtime-ktx:2.10.5")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.9.0")
+
+    // Bundled on the phone. No image upload or runtime model download.
+    implementation("com.google.mlkit:image-labeling:17.0.9")
+    implementation("com.google.mlkit:text-recognition:16.0.1")
     implementation("com.google.zxing:core:3.5.3")
     implementation("androidx.camera:camera-camera2:1.4.2")
     implementation("androidx.camera:camera-lifecycle:1.4.2")

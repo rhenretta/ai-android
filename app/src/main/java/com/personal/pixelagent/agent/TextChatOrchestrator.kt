@@ -14,6 +14,9 @@ import kotlinx.serialization.json.*
 
 data class ChatTurnResult(val replyText: String, val exitedPrivateMode: Boolean)
 
+/** The Jetson already has this question. Never place it back in the composer. */
+class ResearchInterrupted : IOException("Joan received your question, but the search ended without an answer.")
+
 /** Only the Jetson chooses what enters shared history. Never upload the old phone timeline. */
 class TextChatOrchestrator(
     private val dao: AgentDao,
@@ -27,7 +30,8 @@ class TextChatOrchestrator(
     private val generation = AtomicLong()
     private val shared = MutableStateFlow<List<ConversationTurnEntity>>(emptyList())
     private val transient = MutableStateFlow<List<ConversationTurnEntity>>(emptyList())
-    private val previews = java.util.concurrent.ConcurrentHashMap<String, Set<Long>>()
+    private data class Preview(val input: Long, val output: Long)
+    private val previews = java.util.concurrent.ConcurrentHashMap<String, Preview>()
     private var cursor = 0L
     private var identity: String? = null
 
@@ -38,6 +42,13 @@ class TextChatOrchestrator(
         else ((if (snapshot.isPaired) history else emptyList()) +
             receipts.filter { it.role == TurnRole.ACTION_RECEIPT } +
             live.filterNot { it.sessionId == "private" }).sortedBy { it.timestamp }
+    }
+
+    internal fun clearPairingCache() {
+        resetPrivate()
+        shared.value = emptyList()
+        cursor = 0L
+        identity = null
     }
 
     fun clearTemporary() {
@@ -52,15 +63,29 @@ class TextChatOrchestrator(
         transient.value = emptyList()
     }
 
-    private suspend fun lookupStatus() {
+    private suspend fun lookupStatus(refreshing: Boolean = false) {
         val id = settings.uncertainRequest ?: return
         val result = transport.request("status", buildJsonObject { put("request_id", id) })
-        if (result.string("state") == "pending") throw IOException("Joan is still processing the previous message.")
-        withContext(Dispatchers.IO) { settings.uncertainRequest = null }
+        if (result.string("state") == "pending") {
+            if (refreshing) return
+            throw IOException("Joan is still processing the previous message.")
+        }
+        withContext(Dispatchers.IO) {
+            synchronized(settings) {
+                if (settings.uncertainRequest == id) settings.uncertainRequest = null
+            }
+        }
         // An uncertain send remains a distinct turn. Never send the draft again
         // in the same operation that discovers its outcome, even after restart.
         if (result.string("state") == "completed") {
+            if (refreshing) return
             throw IOException("Joan finished the previous request. Review Chat before sending again.")
+        }
+        previews.remove(id)?.let { old ->
+            transient.update { turns -> turns.filterNot { it.id == old.input || it.id == old.output } }
+        }
+        if (result.string("state") == "interrupted") {
+            throw IOException("Joan received your message but didn’t finish replying. Check any actions before trying again.")
         }
         throw IOException("Joan couldn’t verify the last request. Check its outcome before trying again.")
     }
@@ -74,7 +99,7 @@ class TextChatOrchestrator(
                 identity = settings.pairing
             }
             val check = if (settings.uncertainRequest != null && sending.tryLock()) {
-                try { runCatching { lookupStatus() }.exceptionOrNull() } finally { sending.unlock() }
+                try { runCatching { lookupStatus(refreshing = true) }.exceptionOrNull() } finally { sending.unlock() }
             } else null
             do {
                 val page = transport.request("history", buildJsonObject { put("after", cursor) })
@@ -100,9 +125,13 @@ class TextChatOrchestrator(
                 shared.update { (it + incoming).distinctBy { turn -> turn.id }.takeLast(250) }
                 page.getValue("turns").jsonArray.forEach { raw ->
                     val turn = raw.jsonObject
-                    if (turn.string("role") == "assistant") {
+                    if (turn.string("role") == "user") {
+                        previews[turn.string("request_id")]?.input?.let { input ->
+                            transient.update { turns -> turns.filterNot { it.id == input } }
+                        }
+                    } else if (turn.string("role") == "assistant") {
                         previews.remove(turn.string("request_id"))?.let { replaced ->
-                            transient.update { turns -> turns.filterNot { it.id in replaced } }
+                            transient.update { turns -> turns.filterNot { it.id == replaced.input || it.id == replaced.output } }
                         }
                     }
                 }
@@ -134,15 +163,16 @@ class TextChatOrchestrator(
                 return@withLock ChatTurnResult("Private Mode is off.", true)
             }
         }
-        check(settings.isPaired) { "Pair with Joan first." }
+        val pairing = checkNotNull(settings.pairing) { "Pair with Joan first." }
         if (!private) lookupStatus()
         val id = UUID.randomUUID().toString()
         val epoch = generation.get()
         val input = turn(private, TurnRole.USER, message)
         val output = turn(private, TurnRole.ASSISTANT, "")
         val stream = StringBuilder()
+        var researching = false
         transient.update { it + input }
-        if (!private) previews[id] = setOf(input.id, output.id)
+        if (!private) previews[id] = Preview(input.id, output.id)
         fun removePreview() {
             previews.remove(id)
             transient.update { turns -> turns.filterNot { it.id == input.id || it.id == output.id } }
@@ -150,17 +180,28 @@ class TextChatOrchestrator(
         fun display(text: String) {
             if (generation.get() != epoch || private != settings.isPrivateModeActive()) return
             transient.update { turns ->
-                if (input !in turns) turns
+                if (input !in turns && !previews.containsKey(id)) turns
                 else turns.filterNot { it.id == output.id } + output.copy(text = text)
             }
         }
         try {
-            if (!private) withContext(Dispatchers.IO) { settings.uncertainRequest = id }
+            if (!private) withContext(Dispatchers.IO) {
+                synchronized(settings) {
+                    check(pairing == settings.pairing)
+                    settings.uncertainRequest = id
+                }
+            }
             val result = transport.request("chat", buildJsonObject {
                 put("text", message)
                 put("private", private)
             }, id) { event ->
-                if (event.string("op") == "delta") display(stream.append(event.string("text")).toString())
+                when (event.string("op")) {
+                    "progress" -> {
+                        researching = true
+                        display(event.string("text"))
+                    }
+                    "delta" -> display(stream.append(event.string("text")).toString())
+                }
             }
             if (!private) withContext(Dispatchers.IO) { settings.uncertainRequest = null }
             val reply = result.string("text")
@@ -170,7 +211,15 @@ class TextChatOrchestrator(
             } else previews.remove(id)
             ChatTurnResult(reply, false)
         } catch (e: Exception) {
+            if (researching && !private && e is IOException && e !is JoanRejected &&
+                settings.pairing == pairing && !settings.isPrivateModeActive()) {
+                // Check status on the next refresh. The original search has
+                // already started. Never submit it again on reconnect.
+                display("Waiting for Joan’s answer…")
+                return@withLock ChatTurnResult("", false)
+            }
             removePreview()
+            if (researching && e is JoanRejected) throw ResearchInterrupted()
             if (e is DeviceLockedException) {
                 // The local lock check rejected this turn before it left the phone.
                 if (!private) withContext(Dispatchers.IO) {

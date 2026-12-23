@@ -25,7 +25,7 @@ import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
- * Full-duplex audio pipeline tuned for the Pixel 7 Pro:
+ * Full-duplex audio pipeline for Joan's Android voice and practice sessions.
  * - 24 kHz mono 16-bit PCM capture with hardware AcousticEchoCanceler & NoiseSuppressor
  * - 24 kHz mono 16-bit PCM streaming playback routed to speakerphone (or connected headset/earbuds)
  * - Instant playback buffer flush on user barge-in interruption
@@ -59,6 +59,8 @@ class AudioDuplexController(
 
     private val _rmsLevel = MutableStateFlow(0.08f)
     val rmsLevel: StateFlow<Float> = _rmsLevel.asStateFlow()
+    private val _microphone = MutableStateFlow<String?>(null)
+    internal val microphone = _microphone.asStateFlow()
 
     @SuppressLint("MissingPermission")
     fun start() {
@@ -125,21 +127,36 @@ class AudioDuplexController(
 
         recordJob = scope.launch(Dispatchers.IO) {
             val buffer = ByteArray(INPUT_SAMPLE_RATE * 2 / 10) // 100ms of 16-bit mono PCM
+            var inputId: Int? = null
+            var waiting = 0
             while (isActive) {
-                val read = runCatching { record.read(buffer, 0, buffer.size) }.getOrDefault(-1)
-                if (read < 0) {
+                val read = runCatching {
+                    record.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
+                }.getOrDefault(-1)
+                if (read != buffer.size) {
                     if (isActive) onCaptureError()
                     break
                 }
-                if (read > 0) {
-                    if (!isMuted) {
-                        _rmsLevel.value = computeNormalizedRms(buffer, read)
-                        onMicPcm24kChunk(buffer, read)
-                    } else {
-                        _rmsLevel.value = 0.05f
-                    }
+                // The selected speaker can differ from the active microphone.
+                // Pin the actual input once it starts, including during mute.
+                val device = runCatching { record.routedDevice }.getOrNull()
+                if (device == null && inputId == null && ++waiting < 30) continue
+                if (device == null || (inputId != null && inputId != device.id)) {
+                    if (isActive) onCaptureError()
+                    break
+                }
+                if (inputId == null) {
+                    inputId = device.id
+                    _microphone.value = microphoneRoute(device.type, device.id)
+                }
+                if (!isMuted) {
+                    _rmsLevel.value = computeNormalizedRms(buffer, read)
+                    onMicPcm24kChunk(buffer, read)
+                } else {
+                    _rmsLevel.value = 0.05f
                 }
             }
+            buffer.fill(0)
         }
 
         playbackJob = scope.launch(Dispatchers.IO) {
@@ -232,6 +249,7 @@ class AudioDuplexController(
             }
         }
         audioRecord = null
+        _microphone.value = null
 
         synchronized(playbackLock) {
             playbackGeneration++
@@ -292,5 +310,10 @@ class AudioDuplexController(
     companion object {
         const val INPUT_SAMPLE_RATE = 24_000
         const val OUTPUT_SAMPLE_RATE = 24_000
+
+        // The Android audio port ID is local and temporary. Do not transmit a
+        // headset address, product name, hardware serial or other identifier.
+        internal fun microphoneRoute(type: Int, id: Int) =
+            if (type == AudioDeviceInfo.TYPE_BUILTIN_MIC) "builtin" else "external-$type-$id"
     }
 }

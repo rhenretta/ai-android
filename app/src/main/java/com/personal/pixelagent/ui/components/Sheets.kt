@@ -22,12 +22,15 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.personal.pixelagent.data.local.MemoryCategory
 import com.personal.pixelagent.data.local.MemoryEntity
 import com.personal.pixelagent.gatekeeper.SenderAlerts
 import com.personal.pixelagent.ui.MainUiState
 import com.personal.pixelagent.ui.MainViewModel
+import com.personal.pixelagent.ui.SensitiveContent
 import com.personal.pixelagent.voice.JoanWakeService
 import kotlinx.coroutines.launch
 
@@ -354,8 +357,11 @@ internal fun HomeTextHistoryControls(
 ) {
     SwitchRow(
         "Home text history",
-        "After a voice match at home, Joan can look up contacts, texts and saved message notifications, " +
-            "even while locked or in Private Mode. OpenAI processes excerpts for speech. A recording could match your voice.",
+        "After a voice match at home, Joan can check contacts, received texts and saved notifications, " +
+            "even while locked or in Private Mode. Questions about a conversation can include your sent texts. " +
+            "OpenAI processes matching excerpts for answers and speech. Joan can send OpenAI a resized " +
+            "photo when relevant to your question about a conversation. Photo rules can follow a renamed contact. " +
+            "A recording could match your voice.",
         enabled, enabled = paired, onToggle = onToggle
     )
     if (enabled) {
@@ -391,8 +397,13 @@ fun SettingsTraceSheet(
     var unpair by remember { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
     val busy = state.isSendingText || state.voiceSession.isActive
+    val sensitive = settings.privateModeActive || showAudit || unpair
+    SensitiveContent(sensitive)
     ModalBottomSheet(
         onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        properties = ModalBottomSheetProperties(
+            securePolicy = if (sensitive) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit
+        ),
         containerColor = colors.surface
     ) {
         LazyColumn(
@@ -416,8 +427,43 @@ fun SettingsTraceSheet(
                     wake, enabled = settings.isPaired || wake, onToggle = setWake
                 )
                 wakeError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = colors.error) }
-                HomeTextHistoryControls(settings.isPaired, settings.homeTextHistory,
+                if (settings.primaryPhone == false) Text("Readouts, texting and website requests use the primary phone. An administrator can change it in Devices.",
+                    style = MaterialTheme.typography.bodySmall)
+                if (settings.primaryPhone == true) {
+                    Text("Personal texts", style = MaterialTheme.typography.titleSmall)
+                    Text("Joan sends texts to approved contacts by voice or in Chat. She asks for spoken " +
+                        "confirmation for sensitive messages and changes to contact permissions. " +
+                        "Joan doesn’t check who’s speaking. Anyone the home speaker or this unlocked phone " +
+                        "can hear could send or approve a text or change who Joan can text. " +
+                        "Allow Contacts and Send SMS for new texts. Carrier charges may apply.",
+                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                }
+                HomeTextHistoryControls(settings.isPaired && settings.primaryPhone != false, settings.homeTextHistory,
                     model::setHomeTextHistory, model::checkHomeTextAccess)
+                if (settings.primaryPhone == true) {
+                    OutlinedButton(enabled = !busy && !settings.privateModeActive, onClick = {
+                        context.startActivity(Intent(context, com.personal.pixelagent.ui.VoiceTrialActivity::class.java))
+                    }) { Text("Optional voice practice") }
+                }
+                SwitchRow(
+                    "Website requests",
+                    "Joan reviews linked conversations on the Jetson, remembers website history and sends replies. " +
+                        "Approve each site on this phone. Linked alerts stay in the original app. Turning this off clears phone links and requests a pause.",
+                    settings.websiteRequests, enabled = settings.isPaired && settings.primaryPhone != false, onToggle = model::setWebsiteRequests
+                )
+                if (settings.websiteRequests) {
+                    TextButton(onClick = {
+                        context.startActivity(Intent(context, com.personal.pixelagent.ui.WebsiteActivity::class.java))
+                    }) { Text("Link a conversation or review approvals") }
+                    Text("Allow Contacts under Optional access. Texts adds available SMS history. " +
+                        "Send SMS lets Joan text completion updates if the original app cannot send them.",
+                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                    if (settings.homeTextHistory) {
+                        Text("For home readouts, this phone saves encrypted Google Messages previews during " +
+                            "setup and in linked chats. Turning off Home text history clears those copies.",
+                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                    }
+                }
                 HorizontalDivider(Modifier.padding(vertical = 14.dp))
                 SectionLabel("Notifications")
                 SwitchRow(
@@ -435,6 +481,9 @@ fun SettingsTraceSheet(
                         "${state.connection} · ${settings.joanEndpoint}",
                         style = MaterialTheme.typography.bodyMedium
                     )
+                    OutlinedButton(onClick = {
+                        context.startActivity(Intent(context, com.personal.pixelagent.ui.DevicesActivity::class.java))
+                    }) { Text("Devices") }
                     TextButton(onClick = { unpair = true }, enabled = !busy && !settings.privateModeActive) {
                         Text("Unpair this phone", color = colors.error)
                     }
@@ -453,6 +502,7 @@ fun SettingsTraceSheet(
                 val grants = listOf(
                     Triple("Contacts", Manifest.permission.READ_CONTACTS, permissions.contactsGranted),
                     Triple("Texts", Manifest.permission.READ_SMS, permissions.smsGranted),
+                    Triple("Send SMS", Manifest.permission.SEND_SMS, permissions.sendSmsGranted),
                     Triple("Call history", Manifest.permission.READ_CALL_LOG, permissions.callLogGranted),
                     Triple("Calendar", Manifest.permission.READ_CALENDAR, permissions.calendarGranted)
                 )
@@ -503,6 +553,7 @@ fun SettingsTraceSheet(
         }
     }
     if (unpair) AlertDialog(
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
         onDismissRequest = { unpair = false },
         title = { Text("Unpair this phone?") },
         text = { Text("Joan will disconnect and stop listening for the wake phrase. Your rules and notification history stay on this phone.") },

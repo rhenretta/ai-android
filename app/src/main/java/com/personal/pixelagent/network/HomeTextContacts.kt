@@ -2,6 +2,7 @@ package com.personal.pixelagent.network
 
 import java.text.Normalizer
 import kotlin.math.abs
+import okio.ByteString
 import okio.ByteString.Companion.encodeUtf8
 
 internal class TextContact(
@@ -10,10 +11,30 @@ internal class TextContact(
 ) {
     val full = label(name)
     val first = full.substringBefore(' ')
+    fun matchesLookupKey(value: String): Boolean = key.isNotBlank() && value == key
 
     // An alias helps find a person but cannot redirect an existing relationship.
     val ref by lazy {
         (listOf(key, full) + phones.sorted()).joinToString("\u0000").encodeUtf8().sha256().hex()
+    }
+
+    // A lookup reference must change on a rename, but a photo restriction must
+    // still apply if *any* directory identity or phone number remains the same.
+    fun imagePolicyRefs(secret: ByteString): List<String> {
+        require(secret.size == 32 && phones.size <= 64)
+        fun tag(kind: String, value: String) = "joan/photo-policy/v1/$kind\u0000$value".encodeUtf8()
+            .hmacSha256(secret).hex()
+        val identities = buildSet {
+            if (key.isNotBlank()) add(tag("lookup", key))
+            for (number in phones) {
+                // Phone entries have already been normalized by TextNumbers or Android.
+                val digits = number.filter(Char::isDigit)
+                require(digits.isNotEmpty())
+                add(tag("phone", digits))
+            }
+        }
+        require(identities.size in 1..64) // Never truncate away a possible deny match.
+        return identities.sorted()
     }
 
     companion object {

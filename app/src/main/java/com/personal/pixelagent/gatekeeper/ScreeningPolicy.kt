@@ -114,7 +114,7 @@ internal object ScreeningPolicy {
     fun fallback(n: CapturedNotificationPayload, rules: List<MemoryEntity>): TriageVerdict {
         exactDecision(n, rules, requireSenderAlert = false)?.let { return it }
         val tier = if (n.isMessage()) TriageTier.PASSTHROUGH_ERROR else TriageTier.SUMMARY
-        return TriageVerdict("Joan unavailable. Android message type determined delivery.", tier,
+        return TriageVerdict("The phone used the notification type to decide delivery.", tier,
             summaryBullet = "[Unreviewed] ${n.title}: ${n.body}")
     }
 

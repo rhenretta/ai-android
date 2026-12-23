@@ -51,7 +51,7 @@ class JoanWakeService : Service() {
                     JoanWakeDetector(this@JoanWakeService).use { detector ->
                         while (isActive) {
                             LiveVoiceForegroundService.sessionState.first { !it.isActive }
-                            if (audio.mode != AudioManager.MODE_NORMAL) {
+                            if (practicing || audio.mode != AudioManager.MODE_NORMAL) {
                                 delay(1000)
                                 continue
                             }
@@ -78,7 +78,7 @@ class JoanWakeService : Service() {
     }
 
     private suspend fun converse() {
-        if (LiveVoiceForegroundService.sessionState.value.isActive || audio.mode != AudioManager.MODE_NORMAL) return
+        if (practicing || LiveVoiceForegroundService.sessionState.value.isActive || audio.mode != AudioManager.MODE_NORMAL) return
         val done = CompletableDeferred<Unit>()
         notifications.notify(ID, notification(true))
         try {
@@ -103,7 +103,7 @@ class JoanWakeService : Service() {
             recorder.startRecording()
             check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING)
             var offset = 0
-            while (currentCoroutineContext().isActive && !LiveVoiceForegroundService.sessionState.value.isActive &&
+            while (currentCoroutineContext().isActive && !practicing && !LiveVoiceForegroundService.sessionState.value.isActive &&
                 audio.mode == AudioManager.MODE_NORMAL) {
                 val count = recorder.read(frame, offset, frame.size - offset, AudioRecord.READ_BLOCKING)
                 check(count > 0)
@@ -121,14 +121,22 @@ class JoanWakeService : Service() {
         }
     }
 
-    private fun notification(talking: Boolean): Notification {
+    internal fun answerWindow(waiting: Boolean) {
+        if (active.value) notifications.notify(ID, notification(true, waiting))
+    }
+
+    private fun notification(talking: Boolean, waiting: Boolean = false): Notification {
         val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         val stop = PendingIntent.getService(this, 0, Intent(this, JoanWakeService::class.java).setAction(STOP), flags)
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), flags)
         return NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_mic).setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
             .setContentTitle(if (talking) "Talking to Joan" else "Listening for “Hey Joan”")
-            .setContentText(if (talking) "Voice is active" else "Wake detection runs on this phone")
+            .setContentText(when {
+                waiting -> "Listening for your answer for up to 15 seconds"
+                talking -> "Voice is active"
+                else -> "Wake detection runs on this phone"
+            })
             .addAction(R.drawable.ic_stop, "Stop", stop).build()
     }
 
@@ -141,6 +149,7 @@ class JoanWakeService : Service() {
     }
 
     companion object {
+        @Volatile internal var practicing = false
         private const val CHANNEL = "joan_wake"
         private const val ID = 8464
         private const val STOP = "com.personal.pixelagent.WAKE_STOP"

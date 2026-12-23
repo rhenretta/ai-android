@@ -17,8 +17,11 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import com.personal.pixelagent.data.local.ConversationTurnEntity
 import com.personal.pixelagent.data.local.NotificationRecordEntity
 import com.personal.pixelagent.data.local.TriageTier
+import com.personal.pixelagent.data.local.TurnModality
+import com.personal.pixelagent.data.local.TurnRole
 import com.personal.pixelagent.data.settings.AgentSettingsSnapshot
 import com.personal.pixelagent.ui.components.HomeTextHistoryControls
 import com.personal.pixelagent.ui.components.NotificationInbox
@@ -45,6 +48,46 @@ class JoanNavigationTest {
     private fun tab(label: String) = compose.onNode(
         hasText(label) and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
     )
+
+    @Test fun shortChatKeepsTheDraftAndErrorSeparateWithoutTextingPrompts() {
+        val error = "Joan couldn’t verify the last request. Check its outcome before trying again."
+        val question = "What has the overall community response been to the latest update?"
+        val prior = "An earlier reply in the conversation. ".repeat(40)
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        val state = mutableStateOf(MainUiState(
+            settings = AgentSettingsSnapshot(true, "", true, false, "", "", null, primaryPhone = true),
+            permissions = PermissionReadinessState(listenerEnabled = true, notificationsGranted = true),
+            digestItems = emptyList(), spamRecords = emptyList(), alerts = emptyList(),
+            connection = "Connected", timeline = listOf(
+                ConversationTurnEntity(1, "joan", TurnModality.TEXT, TurnRole.ASSISTANT, prior),
+                ConversationTurnEntity(2, "joan", TurnModality.TEXT, TurnRole.USER, question)
+            ),
+            activeMemories = emptyList(), recentTraces = emptyList(), voiceSession = LiveVoiceSessionState(),
+            isSendingText = false, isPairing = false, bannerError = error, notice = null
+        ))
+        var sends = 0
+        activity.setContent {
+            JoanTheme {
+                // Approximate the space between the header and the open Pixel keyboard.
+                Column(Modifier.size(370.dp, 436.dp)) {
+                    ScreenNotices(state.value, {}, {}, {}) { state.value = state.value.copy(bannerError = null) }
+                    Box(Modifier.weight(1f)) { Chat(state.value) {} }
+                    Composer(question, {}, state.value, remember { FocusRequester() }, { sends++ }, {})
+                }
+            }
+        }
+        val warning = compose.onNodeWithText(error).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val older = compose.onNodeWithText(prior).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        assertTrue("Older message $older overlapped warning $warning", older.top > warning.bottom)
+        compose.onNodeWithText("Unlock texting").assertDoesNotExist()
+        compose.onNodeWithText("Dismiss").performClick()
+        compose.onNodeWithText(error).assertDoesNotExist()
+        compose.onNodeWithText("Unlock texting").assertDoesNotExist()
+        compose.onNode(hasSetTextAction() and hasText(question)).assertIsDisplayed()
+        compose.runOnIdle { assertEquals(0, sends) }
+        compose.onNodeWithContentDescription("Send message").assertIsEnabled().performClick()
+        compose.runOnIdle { assertEquals(1, sends) }
+    }
 
     @Test fun homeHistoryCanBeRevokedDuringAnAccessCheckAndOnlyShowsSourceAvailability() {
         val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()

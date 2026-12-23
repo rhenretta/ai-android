@@ -92,6 +92,11 @@ class SeenMessageTracker(
         }
     }
 
+    internal fun clearPairingCache() {
+        telephonyCheckJob?.cancel()
+        activeWindow = null
+    }
+
     fun onWindowPackageSwitched(foregroundPackage: String) {
         val current = activeWindow
         if (current != null && current.packageName != foregroundPackage) {

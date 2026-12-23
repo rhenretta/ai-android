@@ -28,6 +28,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
+import com.personal.pixelagent.ui.SensitiveContent
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.zxing.RGBLuminanceSource
@@ -50,7 +51,8 @@ fun OnboardingCard(
         if (!state.settings.isPaired) {
             Text("Pair your phone", style = MaterialTheme.typography.headlineSmall)
             Text(
-                "Scan the pairing code from your Jetson, then enter the six digits shown here in its terminal.",
+                "For your first device, open Settings → Devices → Android phone on the Jetson. " +
+                    "Tap Pair with Joan below, then Scan QR code.",
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Button(onClick = { showCode = true }, enabled = !state.isPairing) {
@@ -86,6 +88,7 @@ fun OnboardingCard(
 
 @Composable
 private fun PairingDialog(onDismiss: () -> Unit, onPair: (String) -> Unit) {
+    SensitiveContent()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     // Never save a pairing secret in a state bundle, to disk or in diagnostics.
@@ -141,18 +144,19 @@ private fun PairingDialog(onDismiss: () -> Unit, onPair: (String) -> Unit) {
                         onScanned = {
                             scanning = false
                             payload = it
-                            if (pairingHost(it) == null) error = "That code doesn’t look like a Joan pairing code."
+                            if (pairingHost(it) == null) error = "Scan the QR code from Joan’s invitation."
                         },
                         onFailure = {
                             scanning = false
-                            error = "Camera unavailable. Open or paste a pairing code instead."
+                            error = "Camera unavailable. Open or paste the full invitation instead."
                         }
                     )
                 } else if (host != null) {
-                    Text("Pair using the code you just created on your Jetson.")
+                    Text("Check the address below, then tap Pair to see your six confirmation digits.")
                     Text(host, style = MaterialTheme.typography.titleMedium)
                     TextButton(onClick = { payload = ""; error = null }) { Text("Use a different code") }
                 } else {
+                    Text("Scan the QR code on your Jetson or an administrator device.")
                     Button(
                         enabled = !reading,
                         onClick = {
@@ -171,14 +175,14 @@ private fun PairingDialog(onDismiss: () -> Unit, onPair: (String) -> Unit) {
                         value = payload,
                         onValueChange = { payload = it.take(8192); error = null },
                         modifier = Modifier.fillMaxWidth(),
-                        label = { Text("Paste pairing code") },
+                        label = { Text("Paste full invitation (optional)") },
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                         maxLines = 2
                     )
                 }
                 if (error != null || (!scanning && payload.isNotEmpty() && host == null)) {
-                    Text(error ?: "Check the pairing code.", color = MaterialTheme.colorScheme.error)
+                    Text(error ?: "Paste the full invitation here. The six digits come after you tap Pair.", color = MaterialTheme.colorScheme.error)
                 }
             }
         },

@@ -14,6 +14,7 @@ import android.service.notification.StatusBarNotification
 import androidx.core.os.BundleCompat
 import com.personal.pixelagent.PixelAgentApp
 import com.personal.pixelagent.context.CommunicationContextEngine
+import com.personal.pixelagent.data.settings.SecureSettingsStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -39,12 +40,12 @@ class GatekeeperNotificationListener : NotificationListenerService() {
         ) { _, latestPayload ->
             val container = app.container
             try {
-                container.triageEngine.evaluateAndRoute(latestPayload)
+                if (container.settingsStore.isPaired) container.triageEngine.evaluateAndRoute(latestPayload)
                 container.settingsStore.finished(latestPayload.sbnKey, latestPayload.postedAt)
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                container.settingsStore.setLastDegradedError("Notification saved. Waiting for recovery.")
+                container.settingsStore.setLastDegradedError(SecureSettingsStore.RECOVERY_WARNING)
             }
         }
         // Preserve admission order for the journal. Network decisions run independently.
@@ -52,7 +53,11 @@ class GatekeeperNotificationListener : NotificationListenerService() {
             for (item in admissions) {
                 val key = item.sbnKey
                 if (versions[key] != item.postedAt) continue
-                val saved = runCatching { app.container.settingsStore.stage(item) }.getOrDefault(false)
+                val saved = runCatching {
+                    synchronized(app.container.settingsStore) {
+                        app.container.settingsStore.isPaired && app.container.settingsStore.stage(item)
+                    }
+                }.getOrDefault(false)
                 if (!saved) {
                     versions.remove(key, item.postedAt)
                     continue // Original is still in the shade.
@@ -63,7 +68,9 @@ class GatekeeperNotificationListener : NotificationListenerService() {
                             !app.container.settingsStore.isPaired ||
                             !app.container.settingsStore.isGatekeeperEnabled() ||
                             !app.container.channelsManager.canPostNotifications() ||
-                            getActiveNotifications(arrayOf(key)).orEmpty().none { it.postTime == item.postedAt }
+                            getActiveNotifications(arrayOf(key)).orEmpty().none {
+                                it.postTime == item.postedAt && !app.container.websites.inbox.keepOriginal(it)
+                            }
                         ) false else {
                             cancelNotification(key)
                             coalescer.submit(key, item)
@@ -81,9 +88,12 @@ class GatekeeperNotificationListener : NotificationListenerService() {
         super.onListenerConnected()
         val app = applicationContext as? PixelAgentApp ?: return
         val container = app.container
+        container.homeTexts.activePhotos.connect(this)
         container.joan.listenerReady = true
         container.joan.ensureConnected()
-        val originals = activeNotifications.orEmpty().associate { it.key to it.postTime }
+        val active = activeNotifications.orEmpty()
+        container.websites.inbox.connected(this, active)
+        val originals = active.associate { it.key to it.postTime }
         listenerScope.launch(Dispatchers.IO) {
             for (item in container.settingsStore.pendingNotifications()) {
                 if (versions.containsKey(item.sbnKey)) continue
@@ -108,6 +118,12 @@ class GatekeeperNotificationListener : NotificationListenerService() {
         if (sbn == null) return
         val app = applicationContext as? PixelAgentApp ?: return
         if (sbn.packageName == app.packageName) return
+        if (app.container.websites.inbox.posted(this, sbn)) {
+            // Retire any older screening decision. Keep the original alert's
+            // unique reply action available for the verified conversation.
+            leaveInShade(app, sbn)
+            return
+        }
         val ranking = Ranking().takeIf { rankingMap?.getRanking(sbn.key, it) == true }
         if (!app.container.settingsStore.isGatekeeperEnabled() || !app.container.settingsStore.isPaired ||
             !app.container.channelsManager.canPostNotifications() ||
@@ -224,6 +240,7 @@ class GatekeeperNotificationListener : NotificationListenerService() {
         val app = applicationContext as? PixelAgentApp ?: return
         val userRemoved = reason == REASON_CLICK || reason == REASON_CANCEL || reason == REASON_CANCEL_ALL
         if (sbn.packageName != app.packageName) {
+            app.container.websites.inbox.removed(sbn)
             // Our own interception reports REASON_LISTENER_CANCEL and leaves the routed card active.
             if (userRemoved || reason == REASON_APP_CANCEL || reason == REASON_APP_CANCEL_ALL) {
                 leaveInShade(app, sbn)
@@ -250,7 +267,8 @@ class GatekeeperNotificationListener : NotificationListenerService() {
             val sourceVersions = cleared.associate { it.sbnKey to it.postedAt }
             withContext(Dispatchers.Main.immediate) {
                 val activeMatches = getActiveNotifications(sourceVersions.keys.toTypedArray()).orEmpty()
-                    .filter { active -> sourceVersions[active.key]?.let { active.postTime <= it } == true }
+                    .filter { active -> sourceVersions[active.key]?.let { active.postTime <= it } == true &&
+                        !app.container.websites.inbox.keepOriginal(active) }
                 if (activeMatches.isNotEmpty()) {
                     cancelNotifications(activeMatches.map { it.key }.toTypedArray())
                 }
@@ -279,13 +297,17 @@ class GatekeeperNotificationListener : NotificationListenerService() {
     }
 
     override fun onListenerDisconnected() {
+        (applicationContext as? PixelAgentApp)?.container?.homeTexts?.activePhotos?.disconnect(this)
         (applicationContext as? PixelAgentApp)?.container?.joan?.listenerReady = false
+        (applicationContext as? PixelAgentApp)?.container?.websites?.inbox?.disconnected(this)
         super.onListenerDisconnected()
         requestRebind(ComponentName(this, GatekeeperNotificationListener::class.java))
     }
 
     override fun onDestroy() {
+        (applicationContext as? PixelAgentApp)?.container?.homeTexts?.activePhotos?.disconnect(this)
         (applicationContext as? PixelAgentApp)?.container?.joan?.listenerReady = false
+        (applicationContext as? PixelAgentApp)?.container?.websites?.inbox?.disconnected(this)
         admissions.close()
         super.onDestroy()
         listenerScope.cancel()

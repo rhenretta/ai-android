@@ -5,11 +5,9 @@ import android.app.KeyguardManager
 import android.content.pm.PackageManager
 import android.content.Intent
 import android.os.Bundle
-import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
@@ -33,6 +31,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -67,6 +66,7 @@ import kotlinx.coroutines.flow.collectLatest
 
 class MainActivity : ComponentActivity() {
     private val model: MainViewModel by viewModels()
+    private val client get() = (application as PixelAgentApp).container.joan
     private var focusKeyboard by mutableIntStateOf(0)
     private var openDigest by mutableIntStateOf(0)
 
@@ -74,8 +74,11 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         handleExtras(intent)
-        val foreground = ForegroundRefresh(this, model.picks::invalidateOnUnlock)
-        setContent {
+        val foreground = ForegroundRefresh(this) {
+            model.picks.invalidateOnUnlock()
+            (application as PixelAgentApp).container.updates.resumePendingCheck()
+        }
+        setJoanContent {
             JoanTheme {
                 val state by model.uiState.collectAsStateWithLifecycle()
                 val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -94,10 +97,7 @@ class MainActivity : ComponentActivity() {
                         model.refreshChat()
                     }
                 }
-                DisposableEffect(state.settings.privateModeActive) {
-                    if (state.settings.privateModeActive) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                    onDispose { window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
-                }
+                SensitiveContent(state.settings.privateModeActive || state.isPairing || state.connection.startsWith(PAIR_CONFIRM))
                 JoanScreen(
                     state, model, foreground, focusKeyboard, openDigest,
                     request = { permissions.launch(arrayOf(it)) },
@@ -106,11 +106,19 @@ class MainActivity : ComponentActivity() {
                             microphone.launch(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS))
                         } else JoanWakeService.setEnabled(this, enabled)
                     },
-                    launchVoice = { startActivity(Intent(this, VoiceOverlayActivity::class.java)) }
+                    launchVoice = {
+                        client.textSessions.prepareHandoff()
+                        startActivity(Intent(this, VoiceOverlayActivity::class.java))
+                    }
                 )
                 ConfirmPhoneAction()
             }
         }
+    }
+
+    override fun onPause() {
+        client.textSessions.chatForeground(false)
+        super.onPause()
     }
 
     override fun onStop() {
@@ -123,7 +131,9 @@ class MainActivity : ComponentActivity() {
     // still apply. No exported intents, clipboard or shared storage carry it.
     override fun onResume() {
         super.onResume()
+        client.textSessions.chatForeground(true)
         model.refreshPermissions()
+        (application as PixelAgentApp).container.updates.resumePendingCheck()
         if (BuildConfig.DEBUG && !getSystemService(KeyguardManager::class.java).isDeviceLocked) {
             val file = noBackupFilesDir.resolve("joan-invitation.json")
             if (file.isFile) {
@@ -163,6 +173,7 @@ private fun JoanScreen(
     state: MainUiState, model: MainViewModel, foreground: ForegroundRefresh, focusKeyboard: Int, openDigest: Int,
     request: (String) -> Unit, setWake: (Boolean) -> Unit, launchVoice: () -> Unit
 ) {
+    val texting = (LocalContext.current.applicationContext as PixelAgentApp).container.joan.textSessions
     var page by rememberSaveable { mutableStateOf(Page.TODAY) }
     var sheet by rememberSaveable { mutableStateOf<Sheet?>(null) }
     var selected by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -190,7 +201,10 @@ private fun JoanScreen(
     }
     fun navigate(next: Page, typing: Boolean = false) {
         if (next == Page.FOR_YOU && page != Page.FOR_YOU) beforePicks = page
-        if (page == Page.CHAT && next != Page.CHAT) model.clearTemporary()
+        if (page == Page.CHAT && next != Page.CHAT) {
+            texting.endChat()
+            model.clearTemporary()
+        }
         if (!typing) manager.clearFocus()
         selected = null
         sheet = null
@@ -232,17 +246,8 @@ private fun JoanScreen(
         controls = { manager.clearFocus(); sheet = Sheet.SETTINGS },
         navigate = { next -> if (page != next || selected != null) navigate(next) }
     ) {
-        when {
-            state.settings.privateModeActive ->
-                Notice("Private conversation", "Exit", model::togglePrivateMode)
-            state.isPairing -> Notice("Pairing with Joan…", "Cancel", model::cancelPairing)
-            state.settings.isPaired && !state.connected ->
-                Notice("Using phone rules. You can review alerts and draft a message while Joan is offline.")
-            !state.settings.gatekeeperEnabled ->
-                Notice("Notification filtering is paused.", "Resume", model::toggleGatekeeper)
-            state.notice != null -> Notice(state.notice)
-        }
-        if (state.bannerError != null) Notice(state.bannerError, "Dismiss", model::dismissBannerError, error = true)
+        ScreenNotices(state, model::togglePrivateMode, model::cancelPairing,
+            model::toggleGatekeeper, model::dismissBannerError)
 
         Box(Modifier.weight(1f).fillMaxWidth()) {
             val recordId = selected
@@ -310,7 +315,7 @@ private fun JoanScreen(
         AlertDialog(
             properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false),
             onDismissRequest = model::cancelPairing,
-            title = { Text("Confirm on your Jetson") },
+            title = { Text("Confirm pairing") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
                     Text(
@@ -320,7 +325,7 @@ private fun JoanScreen(
                         ),
                         color = MaterialTheme.colorScheme.primary
                     )
-                    Text("Type these six digits in the Jetson terminal to approve this phone.")
+                    Text("On the Jetson or administrator device that showed the QR code, check this phone’s name and enter these six digits. If you started in a terminal, enter them there.")
                 }
             },
             confirmButton = { TextButton(onClick = model::cancelPairing) { Text("Cancel pairing") } }
@@ -364,7 +369,26 @@ private fun ForYou(
 }
 
 @Composable
-private fun Notice(message: String, action: String? = null, onAction: () -> Unit = {}, error: Boolean = false) {
+internal fun ScreenNotices(
+    state: MainUiState, exitPrivate: () -> Unit, cancelPairing: () -> Unit,
+    resumeFiltering: () -> Unit, dismissError: () -> Unit
+) {
+    when {
+        state.settings.privateModeActive -> Notice("Private conversation", "Exit", exitPrivate)
+        state.isPairing -> Notice("Pairing with Joan…", "Cancel", cancelPairing)
+        state.settings.isPaired && !state.connected ->
+            Notice("Using phone rules. You can review alerts and draft a message while Joan is offline.")
+        !state.settings.gatekeeperEnabled ->
+            Notice("Notification filtering is paused.", "Resume", resumeFiltering)
+        state.notice != null -> Notice(state.notice)
+    }
+    if (state.bannerError != null) Notice(state.bannerError, "Dismiss", dismissError, error = true)
+}
+
+@Composable
+private fun Notice(
+    message: String, action: String? = null, onAction: () -> Unit = {}, error: Boolean = false
+) {
     val colors = MaterialTheme.colorScheme
     Row(
         Modifier.fillMaxWidth().padding(top = 8.dp)
@@ -382,7 +406,7 @@ private fun Notice(message: String, action: String? = null, onAction: () -> Unit
 }
 
 @Composable
-private fun Chat(state: MainUiState, undo: (ConversationTurnEntity) -> Unit) {
+internal fun Chat(state: MainUiState, undo: (ConversationTurnEntity) -> Unit) {
     val scroll = rememberLazyListState()
     val turns = state.timeline
     val last = turns.lastOrNull()
@@ -390,8 +414,10 @@ private fun Chat(state: MainUiState, undo: (ConversationTurnEntity) -> Unit) {
         if (scroll.firstVisibleItemIndex <= 1 || last?.role == TurnRole.USER) scroll.scrollToItem(0)
     }
     LazyColumn(
-        Modifier.fillMaxSize(), state = scroll, reverseLayout = true,
-        contentPadding = PaddingValues(vertical = 18.dp), verticalArrangement = Arrangement.spacedBy(18.dp, Alignment.Bottom)
+        // Keep a gap outside the scrolling viewport. Lazy content padding
+        // alone scrolls away when the keyboard or a notice reduces its height.
+        Modifier.fillMaxSize().padding(vertical = 8.dp).clipToBounds(), state = scroll, reverseLayout = true,
+        contentPadding = PaddingValues(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(18.dp, Alignment.Bottom)
     ) {
         if (state.isSendingText) item {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -410,6 +436,7 @@ private fun Chat(state: MainUiState, undo: (ConversationTurnEntity) -> Unit) {
             )
         }
         items(turns.asReversed(), key = { "${it.sessionId}:${it.id}:${it.role}" }) { turn ->
+            SensitiveContent(turn.sessionId == "private" || turn.sessionId == "temporary" || turn.role == TurnRole.ACTION_RECEIPT)
             if (turn.role == TurnRole.ACTION_RECEIPT) {
                 Receipt(turn) { undo(turn) }
             } else {
@@ -486,6 +513,7 @@ internal fun ConfirmPhoneAction() {
     val client = (context.applicationContext as PixelAgentApp).container.joan
     val pending by client.replyDraft.collectAsStateWithLifecycle(minActiveState = Lifecycle.State.RESUMED)
     val draft = pending ?: return
+    SensitiveContent()
     fun answer(approved: Boolean) {
         val unlocked = !context.getSystemService(KeyguardManager::class.java).isDeviceLocked
         client.confirmReply(draft.id, approved && unlocked && owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))

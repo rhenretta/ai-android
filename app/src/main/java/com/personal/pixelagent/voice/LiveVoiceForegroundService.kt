@@ -37,8 +37,14 @@ data class LiveVoiceSessionState(
     val latestActionReceipt: String? = null,
     val rmsLevel: Float = 0.08f,
     val isMuted: Boolean = false,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val awaitingTextAnswer: Boolean = false,
+    val lockedSession: Boolean = false,
+    val privateTranscript: Boolean = false
 ) {
+    val requiresSecureScreen: Boolean
+        get() = isPrivateMode || lockedSession || awaitingTextAnswer || latestActionReceipt != null ||
+            (privateTranscript && rollingTranscript.isNotEmpty())
     val isActive: Boolean
         get() = phase != VoiceSessionPhase.IDLE && phase != VoiceSessionPhase.ERROR
 }
@@ -54,6 +60,7 @@ class VoiceSession(
     private val keyguard = owner.getSystemService(KeyguardManager::class.java)
     private val segmenter = VoiceSegmenter()
     private var turn: Job? = null
+    private var answerTimeout: Job? = null
     private var privateMode = false
     private var locked = false
     private var generation = 0
@@ -71,14 +78,14 @@ class VoiceSession(
             }
             segmenter.push(chunk, state.value.phase == VoiceSessionPhase.SPEAKING, ::interrupt) {
                 if (wake && turn?.isActive != true) stop()
-            }?.let { send(it) }
+            }?.let { send(it, segmenter.lastTruncated) }
         }
     }
 
     private fun audioMuted() = state.value.isMuted
 
     fun start() {
-        if (LiveVoiceForegroundService.current != null) {
+        if (LiveVoiceForegroundService.current != null || JoanWakeService.practicing) {
             onDone()
             return
         }
@@ -87,7 +94,8 @@ class VoiceSession(
         locked = keyguard.isDeviceLocked
         if (locked && (!wake || privateMode)) return finish("Unlock the phone to talk to Joan.")
         if (!app.container.settingsStore.isPaired) return finish("Pair with Joan first.")
-        state.value = LiveVoiceSessionState(phase = VoiceSessionPhase.CONNECTING, isPrivateMode = privateMode)
+        state.value = LiveVoiceSessionState(phase = VoiceSessionPhase.CONNECTING, isPrivateMode = privateMode,
+            lockedSession = locked)
         app.container.joan.ensureConnected()
         scope.launch {
             try {
@@ -96,6 +104,9 @@ class VoiceSession(
                 }
                 // Release the wake recorder before initializing the call recorder.
                 delay(150)
+                if (!locked && !privateMode) {
+                    app.container.joan.textSessions.startVoice()
+                }
                 audio.start()
                 if (wake) runCatching {
                     owner.getSystemService(VibratorManager::class.java).defaultVibrator
@@ -129,12 +140,14 @@ class VoiceSession(
 
     private fun interrupt() {
         generation++
+        answerTimeout?.cancel()
+        (owner as? JoanWakeService)?.answerWindow(false)
         turn?.cancel()
         audio.flushPlaybackImmediately()
-        state.update { it.copy(phase = VoiceSessionPhase.LISTENING, rollingTranscript = "") }
+        state.update { it.copy(phase = VoiceSessionPhase.LISTENING, rollingTranscript = "", awaitingTextAnswer = false) }
     }
 
-    private fun send(pcm: ByteArray) {
+    private fun send(pcm: ByteArray, truncated: Boolean) {
         val epoch = generation
         val id = UUID.randomUUID().toString()
         state.update { it.copy(phase = VoiceSessionPhase.THINKING) }
@@ -145,6 +158,10 @@ class VoiceSession(
                         put("audio", Base64.getEncoder().encodeToString(pcm))
                         put("private", privateMode)
                         put("wake", wake)
+                        if (!locked && !privateMode) {
+                            put("truncated", truncated)
+                            put("conversation_voice_mic", checkNotNull(audio.microphone.value))
+                        }
                     }
                 }
                 val result = app.container.joan.request(if (locked) "locked_voice" else "voice", payload, id) { event ->
@@ -157,16 +174,31 @@ class VoiceSession(
                             audio.enqueueSpeakerPcm24k(id, chunk)
                             state.update { it.copy(phase = VoiceSessionPhase.SPEAKING) }
                         } else if (!locked && event.string("op") == "transcript") {
-                            state.update { it.copy(rollingTranscript = event.string("text")) }
+                            // Protect the words until the server knows if this is private.
+                            state.update { it.copy(rollingTranscript = event.string("text"), privateTranscript = true) }
                         }
                     }
                 }
-                if (!locked) state.update { it.copy(rollingTranscript = result.string("text")) }
+                if (!locked) state.update {
+                    it.copy(rollingTranscript = result.string("text"),
+                        privateTranscript = result["temporary"] == JsonPrimitive(true))
+                }
                 delay(100)
                 withTimeout(120_000) { while (audio.isPlaying()) delay(50) }
-                if (wake) stop()
-                else state.update {
+                val followup = !privateMode && !locked && !truncated && !keyguard.isDeviceLocked &&
+                    result["text_followup"] == JsonPrimitive(true)
+                if (wake && !followup) return@launch stop()
+                if (wake) {
+                    segmenter.reset()
+                    (owner as? JoanWakeService)?.answerWindow(true)
+                    answerTimeout = scope.launch {
+                        delay(15_000)
+                        if (epoch == generation) stop()
+                    }
+                }
+                state.update {
                     it.copy(phase = if (it.isMuted) VoiceSessionPhase.MUTED else VoiceSessionPhase.LISTENING,
+                        awaitingTextAnswer = followup,
                         rollingTranscript = if (result["temporary"] == JsonPrimitive(true)) "" else it.rollingTranscript)
                 }
             } catch (e: CancellationException) {
@@ -182,10 +214,17 @@ class VoiceSession(
 
     fun toggleMute() {
         if (!isActive) return
+        if (!locked && keyguard.isDeviceLocked) return stop()
         audio.isMuted = !audio.isMuted
         segmenter.reset()
-        state.update { it.copy(isMuted = audio.isMuted, phase = if (audio.isMuted)
-            VoiceSessionPhase.MUTED else VoiceSessionPhase.LISTENING) }
+        if (audio.isMuted) {
+            if (!locked && !privateMode) app.container.joan.textSessions.stopVoice()
+            interrupt()
+        } else if (!locked && !privateMode) {
+            app.container.joan.textSessions.startVoice()
+        }
+        state.update { it.copy(isMuted = audio.isMuted, awaitingTextAnswer = false,
+            phase = if (audio.isMuted) VoiceSessionPhase.MUTED else VoiceSessionPhase.LISTENING) }
     }
 
     fun stop() = finish(null)
@@ -194,6 +233,7 @@ class VoiceSession(
         if (!isActive) return
         LiveVoiceForegroundService.current = null
         generation++
+        if (!locked && !privateMode) app.container.joan.textSessions.stopVoice()
         scope.cancel()
         segmenter.reset()
         audio.stop()

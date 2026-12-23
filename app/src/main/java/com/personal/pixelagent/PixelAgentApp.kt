@@ -1,6 +1,14 @@
 package com.personal.pixelagent
 
 import android.app.Application
+import com.google.firebase.FirebaseApp
+import com.personal.pixelagent.network.wakeRegistration
+import android.app.NotificationManager
+import com.personal.pixelagent.network.PhoneUpdates
+import com.personal.pixelagent.voice.JoanWakeService
+import com.personal.pixelagent.voice.LiveVoiceForegroundService
+import com.personal.pixelagent.widget.AgentVoiceWidgetProvider
+import kotlinx.coroutines.withContext
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
@@ -17,7 +25,11 @@ import com.personal.pixelagent.gatekeeper.NotificationTriageEngine
 import com.personal.pixelagent.gatekeeper.ZenModeController
 import com.personal.pixelagent.network.HomeTextSearch
 import com.personal.pixelagent.network.JoanClient
+import com.personal.pixelagent.network.WebsiteBridge
+import com.personal.pixelagent.network.LinkedTextHistory
 import com.personal.pixelagent.network.PhoneTools
+import com.personal.pixelagent.network.PersonalTexts
+import com.personal.pixelagent.network.androidPhoneName
 import com.personal.pixelagent.ui.RecommendationFeed
 import kotlinx.coroutines.launch
 import android.app.KeyguardManager
@@ -36,13 +48,27 @@ class AppContainer(context: Context, scope: CoroutineScope) {
 
     private val keyguard = appContext.getSystemService(KeyguardManager::class.java)
     private val http = OkHttpClient()
-    internal val homeTexts = HomeTextSearch(appContext, database.agentDao())
+    internal val homeTexts = HomeTextSearch(appContext, database.agentDao(),
+        linkedHistory = LinkedTextHistory(settingsStore, database.agentDao()).also { it.start(scope) })
     val joan: JoanClient = JoanClient(settingsStore,
         { identity, listener -> identity.connect(http, listener) },
-        scope, { !keyguard.isDeviceLocked }, homeTexts::search, ::phoneTools)
+        scope, { !keyguard.isDeviceLocked }, homeTexts::search,
+        { androidPhoneName(appContext) }, ::phoneTools).also {
+            it.ruleDatabase = database
+            if (FirebaseApp.getApps(appContext).isNotEmpty()) {
+                it.wakeRegistration = { wakeRegistration(appContext) }
+            }
+        }
+
+    internal val websites = WebsiteBridge(appContext, settingsStore, joan, joan.status,
+        homeTexts, database.agentDao(), scope)
+        .also { joan.websites = it }
+
+    private val personalTexts = PersonalTexts(appContext, settingsStore, homeTexts, websites.inbox)
+        .also { joan.personalText = it::handle }
 
     private fun phoneTools() =
-        PhoneTools(appContext, database.agentDao(), toolExecutor, actionIntentCache, triageEngine::clearDigestVersions)
+        PhoneTools(database.agentDao(), toolExecutor, triageEngine::clearDigestVersions)
 
     val memoryRepository: MemoryRepository = MemoryRepository(
         dao = database.agentDao(),
@@ -96,13 +122,40 @@ class AppContainer(context: Context, scope: CoroutineScope) {
 
     val chatOrchestrator = TextChatOrchestrator(database.agentDao(), settingsStore, joan, toolExecutor)
     internal val picks = RecommendationFeed(settingsStore, joan)
+    internal val updates = PhoneUpdates(appContext, settingsStore, joan, scope)
+
+    private suspend fun clearRemovedPhone() {
+        // The encrypted grant was already removed. No stale origin can install
+        // new work during this purge, and pairing is disabled until it finishes.
+        withContext(Dispatchers.Main) {
+            JoanWakeService.setEnabled(appContext, false)
+            LiveVoiceForegroundService.stop(appContext)
+            picks.reset()
+            chatOrchestrator.clearPairingCache()
+            seenMessageTracker.clearPairingCache()
+            websites.inbox.clear()
+        }
+        updates.clearPairing()
+        appContext.noBackupFilesDir.resolve("joan-invitation.json").delete()
+        websites.store.load()
+        triageEngine.clearPrivateCache {
+            actionIntentCache.clear()
+            database.clearAllTables()
+            appContext.getSystemService(NotificationManager::class.java).cancelAll()
+        }
+        AgentVoiceWidgetProvider.requestRefresh(appContext)
+    }
 
     init {
+        joan.removal.purge = ::clearRemovedPhone
+        updates.start()
         scope.launch(Dispatchers.Main.immediate) { picks.runSync(joan.status) }
         toolExecutor.onPrivateModeChanged = { enabled, _ ->
+            joan.textSessions.clear()
             chatOrchestrator.resetPrivate()
             if (!enabled && settingsStore.isPaired) scope.launch {
                 joan.endPrivateSession()
+                joan.refreshWakeRegistration()
             }
         }
         scope.launch {

@@ -1,6 +1,5 @@
 package com.personal.pixelagent.gatekeeper
 
-import android.app.ActivityOptions
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,7 +7,6 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.service.notification.StatusBarNotification
 import com.personal.pixelagent.R
@@ -112,7 +110,7 @@ class NotificationChannelsManager(private val context: Context) {
         val active = activeNotifications.firstOrNull { it.recordId() == recordId }
         val renderedConversationKey = conversationKey
             ?: active?.notification?.extras?.getString(EXTRA_PIXEL_CONVERSATION_KEY)
-        val headerPrefix = if (isErrorPassthrough) "$appName (Offline Pass-Through)" else appName
+        val headerPrefix = if (isErrorPassthrough) "$appName (Unreviewed)" else appName
         val extrasBundle = Bundle().apply {
             putLong(EXTRA_PIXEL_RECORD_ID, recordId)
             putLong(EXTRA_PIXEL_SOURCE_POSTED_AT, sourcePostedAt)
@@ -253,12 +251,12 @@ class NotificationChannelsManager(private val context: Context) {
         val voiceIntent = Intent(context, VoiceOverlayActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
-        val voicePending = createBackgroundAllowedActivityPendingIntent(context, 102, voiceIntent)
+        val voicePending = activityForTap(context, 102, voiceIntent)
 
         val count = activeDigestItems.size
         val headline = when {
             count > 0 -> if (count == 1) "1 held notification" else "$count held notifications"
-            !degradedError.isNullOrBlank() -> "Triage unavailable"
+            !degradedError.isNullOrBlank() -> "Notification review"
             else -> "All clear"
         }
         val preview = activeDigestItems.take(DIGEST_PREVIEW_LIMIT).map { item ->
@@ -271,13 +269,13 @@ class NotificationChannelsManager(private val context: Context) {
             }
         }
         val contentText = when {
-            !degradedError.isNullOrBlank() -> "Triage unavailable. Direct messages are passing through."
+            !degradedError.isNullOrBlank() -> degradedError
             preview.isNotEmpty() -> preview.first().lineSequence().first()
             else -> "Held notifications will appear here."
         }
         val expandedText = buildList {
             if (!degradedError.isNullOrBlank()) {
-                add(if (preview.isEmpty()) degradedError else "Triage unavailable")
+                add(degradedError)
             }
             addAll(preview)
         }.joinToString("\n").ifBlank { contentText }
@@ -346,7 +344,7 @@ class NotificationChannelsManager(private val context: Context) {
         val openSheetIntent = Intent(context, VoiceOverlayActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
-        val openSheetPending = createBackgroundAllowedActivityPendingIntent(context, 105, openSheetIntent)
+        val openSheetPending = activityForTap(context, 105, openSheetIntent)
 
         val title = if (isPrivateMode) "Private Voice · $voiceName" else "Live Voice · $voiceName"
         val builder = Notification.Builder(context, CHANNEL_VOICE_FGS)
@@ -388,31 +386,14 @@ class NotificationChannelsManager(private val context: Context) {
                 CHANNEL_URGENT_SILENT
             }
 
-        fun createBackgroundAllowedActivityPendingIntent(
+        // A direct tap on the widget or notification launches the activity.
+        // Sender-only ActivityOptions cause a creation-time crash on Android 15+.
+        internal fun activityForTap(
             context: Context,
             requestCode: Int,
             intent: Intent
-        ): PendingIntent {
-            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                val options = ActivityOptions.makeBasic().apply {
-                    pendingIntentBackgroundActivityStartMode =
-                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
-                }
-                PendingIntent.getActivity(
-                    context,
-                    requestCode,
-                    intent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-                    options.toBundle()
-                )
-            } else {
-                PendingIntent.getActivity(
-                    context,
-                    requestCode,
-                    intent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-            }
-        }
+        ): PendingIntent = PendingIntent.getActivity(
+            context, requestCode, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
     }
 }

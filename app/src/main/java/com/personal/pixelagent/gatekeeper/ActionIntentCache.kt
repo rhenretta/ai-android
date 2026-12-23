@@ -30,6 +30,11 @@ class ActionIntentCache(private val dao: AgentDao) {
     private val bySbnKey = LruCache<String, CachedNotificationActions>(150)
     private val byRecordId = LruCache<Long, CachedNotificationActions>(150)
 
+    @Synchronized internal fun clear() {
+        bySbnKey.evictAll()
+        byRecordId.evictAll()
+    }
+
     fun captureFromNotification(
         sbnKey: String,
         packageName: String,

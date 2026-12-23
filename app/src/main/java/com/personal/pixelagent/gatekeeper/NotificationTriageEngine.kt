@@ -12,9 +12,6 @@ import com.personal.pixelagent.data.local.TriageTier
 import com.personal.pixelagent.data.memory.RetrievedMemoryContext
 import com.personal.pixelagent.data.settings.SecureSettingsStore
 import com.personal.pixelagent.network.JoanTransport
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -80,6 +77,15 @@ internal fun TriageVerdict.applyDirectTextDefault(
 
 internal enum class InboxUpdate { APPLIED, STALE, REFRESH_FAILED }
 
+// An action-only repost is not another delivery, even after an incomplete review.
+internal fun NotificationRecordEntity.sameDelivery(payload: CapturedNotificationPayload, threadJson: String): Boolean {
+    val sameMessage = payload.latestMessageAt != null && payload.latestMessageAt == latestMessageAt
+    return sbnKey == payload.sbnKey && (sameMessage || !clearedFromDigest || postedAt == payload.postedAt) &&
+        title == payload.title && body == payload.body && sender == payload.sender &&
+        (sameMessage || threadMessagesJson == threadJson) && category == payload.category &&
+        shortcutId == payload.shortcutId && latestMessageAt == payload.latestMessageAt
+}
+
 class NotificationTriageEngine(
     private val context: Context,
     private val dao: AgentDao,
@@ -96,20 +102,16 @@ class NotificationTriageEngine(
         DateTimeFormatter.ofPattern("EEEE, MMM d, yyyy h:mm a z", Locale.US)
 
     private val routingMutex = Mutex()
-    private val screening = Semaphore(4)
+    private val reviewer = NotificationReviewer()
 
     suspend fun evaluateAndRoute(payload: CapturedNotificationPayload, recovering: Boolean = false) {
+        val owner = settingsStore.pairing
+        if (settingsStore.cleanupRequired()) return
         val startedNanos = System.nanoTime()
         val threadJson = json.encodeToString(payload.messagingThreadLines)
         val latest = dao.getLatestNotificationForKey(payload.sbnKey)
         if (latest != null && latest.postedAt > payload.postedAt) return
-        val sameIncomingMessage = payload.latestMessageAt != null && payload.latestMessageAt == latest?.latestMessageAt
-        if (latest != null && latest.errorContext == null &&
-            (sameIncomingMessage || !latest.clearedFromDigest || latest.postedAt == payload.postedAt) &&
-            latest.title == payload.title && latest.body == payload.body && latest.sender == payload.sender &&
-            (sameIncomingMessage || latest.threadMessagesJson == threadJson) && latest.category == payload.category &&
-            latest.shortcutId == payload.shortcutId && latest.latestMessageAt == payload.latestMessageAt
-        ) {
+        if (latest != null && latest.sameDelivery(payload, threadJson)) {
             actionIntentCache.bindRecordId(latest.id, payload.sbnKey)
             if (!latest.clearedFromDigest && latest.tier.showsUrgentAlert()) {
                 routingMutex.withLock {
@@ -153,25 +155,22 @@ class NotificationTriageEngine(
         } else if (localRule != null) {
             Decision(localRule.tier, localRule.rationale, summaryLine = null)
         } else {
-            try {
-                val verdict = withTimeoutOrNull(5_000L) {
-                    check(!recovering && settingsStore.isPaired && settingsStore.isGatekeeperEnabled())
-                    screening.withPermit {
-                        requestVerdict(payload, triageModel, effort, ScreeningPolicy.relevant(payload, rules))
-                    }
-                } ?: error("Screening deadline reached.")
+            val review = reviewer.review(recovering, { settingsStore.isPaired && settingsStore.isGatekeeperEnabled() }) {
+                requestVerdict(payload, triageModel, effort, ScreeningPolicy.relevant(payload, rules))
+            }
+            val verdict = review.verdict
+            if (verdict != null) {
                 Decision(verdict.tier, verdict.rationale, verdict.summaryBullet, verdict.alertBody(payload.body))
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
+            } else {
+                val issue = checkNotNull(review.issue)
                 val local = ScreeningPolicy.fallback(payload, rules)
-                Decision(local.tier, local.rationale, local.summaryBullet,
-                    error = "Using local rules. Joan is unavailable.", failure = failure)
+                Decision(local.tier, "${issue.description} ${local.rationale}", local.summaryBullet, issue = issue)
             }
         }
 
         routingMutex.withLock {
             currentCoroutineContext().ensureActive()
+            if (settingsStore.pairing != owner || settingsStore.cleanupRequired()) return@withLock
             val current = dao.getLatestNotificationForKey(payload.sbnKey)
             // A swipe, seen event, correction or newer version wins over a delayed verdict.
             if (current != latest && (current?.postedAt ?: 0) >= payload.postedAt) return@withLock
@@ -191,7 +190,7 @@ class NotificationTriageEngine(
                 tier = decision.tier,
                 summaryLine = decision.summaryLine?.takeIf { it.isNotBlank() } ?: "${payload.title}: ${payload.body}",
                 clearedFromDigest = opened,
-                errorContext = decision.error,
+                errorContext = decision.issue?.description,
                 latestMessageAt = payload.latestMessageAt
             )
             val conversationKey = record.alertConversationKey().takeIf { decision.tier.showsUrgentAlert() }
@@ -230,13 +229,9 @@ class NotificationTriageEngine(
                 channelsManager.cancelUrgentNotification(recordId, sourcePostedAt = previous.postedAt)
             }
 
-            val oldError = settingsStore.state.value.lastDegradedError
-            if (!alreadyOpen && localRule == null && oldError != decision.error) {
-                settingsStore.setLastDegradedError(decision.error)
-            }
+            // One review cannot establish the health of the paired connection.
             if (previous?.tier == TriageTier.SUMMARY || (!opened && decision.tier == TriageTier.SUMMARY) ||
-                saved.superseded.any { it.tier == TriageTier.SUMMARY } ||
-                oldError != settingsStore.state.value.lastDegradedError
+                saved.superseded.any { it.tier == TriageTier.SUMMARY }
             ) {
                 refreshDigest()
             }
@@ -254,8 +249,8 @@ class NotificationTriageEngine(
             val elapsedMs = (System.nanoTime() - startedNanos) / 1_000_000L
             traceLogger.logDecision(
                 subsystem = "TRIAGE",
-                eventType = if (decision.failure != null) "LOCAL_FALLBACK" else "NOTIFICATION_VERDICT",
-                reasoningRationale = "Notification routed on this phone.",
+                eventType = decision.issue?.let { "REVIEW_${it.name}" } ?: "NOTIFICATION_VERDICT",
+                reasoningRationale = decision.issue?.description ?: "Notification routed on this phone.",
                 decisionPayload = "id=$recordId tier=${decision.tier.name} latency=${elapsedMs}ms"
             )
         }
@@ -319,6 +314,8 @@ class NotificationTriageEngine(
             InboxUpdate.REFRESH_FAILED
         }
     }
+
+    internal suspend fun clearPrivateCache(purge: () -> Unit) = routingMutex.withLock { purge() }
 
     private suspend fun refreshDigest() {
         channelsManager.refreshLiveSummaryNotification(
@@ -386,7 +383,6 @@ class NotificationTriageEngine(
         val rationale: String,
         val summaryLine: String?,
         val urgentBody: String? = null,
-        val error: String? = null,
-        val failure: Exception? = null
+        val issue: ReviewIssue? = null
     )
 }

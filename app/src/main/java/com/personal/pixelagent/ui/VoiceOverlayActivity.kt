@@ -4,14 +4,12 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
-import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -83,11 +81,10 @@ class VoiceOverlayActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
 
         val app = applicationContext as PixelAgentApp
 
-        setContent {
+        setJoanContent {
             JoanTheme {
                 val sessionState by LiveVoiceForegroundService.sessionState.collectAsStateWithLifecycle()
                 val settingsState by app.container.settingsStore.state.collectAsStateWithLifecycle()
@@ -120,6 +117,7 @@ class VoiceOverlayActivity : ComponentActivity() {
                 }
 
                 val isPrivate = sessionState.isPrivateMode || settingsState.privateModeActive
+                SensitiveContent(isPrivate || sessionState.requiresSecureScreen)
 
                 fun closeVoice() {
                     LiveVoiceForegroundService.stop(this)
@@ -258,7 +256,13 @@ private fun FloatingVoiceSheetContent(
                     }
                 }
 
-                // Voice waveform
+                if (!isPrivateMode && state.awaitingTextAnswer) {
+                    Text(
+                        text = "Listening for your answer",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
                 VoiceCadenceWaveform(
                     rmsLevel = state.rmsLevel,
                     phase = state.phase,
