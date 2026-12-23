@@ -8,6 +8,8 @@ Swipe an alert or held item left or right in **Today** or **All held** to dismis
 
 Type to the same Joan who runs on the Jetson. **Chat** shows the shared conversation. Typed replies stay silent. Voice answers play on the phone or its connected headset.
 
+To [send a text from the Jetson](#sending-personal-texts), set up your primary phone once. It can stay locked. If Joan reports an uncertain send, [check what the phone confirmed](#did-my-text-go-through) before repeating the request.
+
 Notification filtering continues while the phone is locked. When you unlock with Joan open, Chat and the visible For You feed refresh automatically. If Joan is in the background, the refresh waits until you return. Unlocking never sends a draft or repeats a phone action.
 
 ## For You
@@ -58,7 +60,7 @@ To start from the Jetson display, follow [Connect the phone](#connect-the-phone)
 
 1. On the administrator phone choose **Add device**, select Android or Mac and confirm with your fingerprint or device credential. The new device must already have compatible Joan software. The invitation expires after five minutes and works once.
 2. Scan the QR code on the new phone or use **Show invitation text** to enter the complete invitation on the prepared device. Keep the invitation private. Confirm the name and enter the six digits shown on the joining device into the administrator screen. Authenticate again.
-3. Grant administrator rights and select the primary phone separately. Verify Android permissions and website conversation links on the replacement phone. A phone that loses the primary role clears pending website actions and old links.
+3. Grant administrator rights and select the primary phone separately. Verify Android permissions and website conversation links on the replacement phone. A phone that loses the primary role clears pending website actions, old links, personal texting permissions and its wake registration. It keeps send receipts to prevent duplicates. Authorize recipients again on the new primary phone.
 4. Use **Remove device** to revoke access. A pending removal remains unconfirmed until the Jetson reports that access was revoked. Check **Cleanup pending** or **Cleanup confirmed** separately. A lost device might never reconnect. The Jetson is protected. Signing out locally leaves the Jetson’s record in place.
 
 When an authenticated removal notice matches the current phone pairing, Joan clears that pairing, private local history, screened notification copies, phone rules, pending website decisions, queued work and cached reply actions. Source messages, other apps, Android permissions and shared history on the Jetson remain intact. Only a restricted cleanup receipt survives until the Jetson acknowledges it. A receipt for a former pairing cannot affect a replacement pairing.
@@ -117,32 +119,51 @@ For screening, the phone sends the current notification, relevant rules and limi
 - **Spam** keeps blocked items available to search, rescue or delete. Moving one item and setting a rule for future items are separate actions.
 - **Phone rules** and Undo work offline. For an exact rule use wording such as `Hold messages from 'Maya' in 'Chat' containing 'order'.` The phone checks all these conditions locally. If Joan misses the screening deadline and no unambiguous exact rule matches, messages alert and other eligible items appear in Held as unreviewed.
 - **Sender alerts** can span messaging apps. Ask in Chat, “Alert me when Alex or Taylor messages me in any app.” Check the names and confirm on the phone. Review the rule under **Today → Rules**. The phone matches exact display names locally, including group authors when available. Two people with the same display name both match. More specific app or thread rules still apply. A relationship saved in conversation alone doesn’t create a phone rule.
-- **Replies to screened notifications** require confirmation of the recipient and message. A successful handoff to the source app does not confirm delivery. If the Android action has expired, open the source app. If a conversation request is interrupted, check Chat and the affected device before repeating it. Joan checks an uncertain text request by ID without resending it.
+- **Replies to screened notifications** require confirmation of the recipient and message. A successful handoff to the source app does not confirm delivery. If the Android action has expired, open the source app. If a conversation request is interrupted, check Chat and the affected device before repeating it.
 
 With home readouts enabled, each new home conversation needs a match to the enrolled speaker. A recording of the owner could pass that check. Android returns up to 20 unseen items on demand and excludes spam. The Jetson may report the phone unavailable during deep sleep or an outage. It does not schedule a readout for later.
 
 ## Sending personal texts
 
-Starting in Android 2.9.4, a configured Jetson can wake the primary phone when you ask to text someone at home. The phone shows a brief **Connecting to Joan** notification and reconnects over its existing encrypted connection. You can leave the phone locked. Push delivery requires Google Play services and an internet connection. Android can delay or prevent delivery, so Joan can still wait for the phone to reconnect on its own.
-
-The phone registers with Firebase Cloud Messaging only after an authenticated Jetson confirms that it is primary and supports wake requests. It sends the Jetson an FCM token, a random value for the pairing and three readiness flags for Contacts, Send SMS and the default SMS line. A wake signal carries only an operation name, the random value, a one-use identifier and an expiry. Google receives no message body, name, phone number or pairing credentials from this feature. A push can only request a reconnect. It cannot replay a request or change anyone’s permissions. The phone rejects expired, repeated, unpaired and mismatched signals.
-
-Joan uses the primary paired phone to send one person a text at a time. On that phone, allow **Settings → Optional access → Contacts**. For new texts and SMS fallback, allow **Send SMS** and set a working default SMS line. Carrier charges may apply. **Home text history** and **Website requests** have separate permissions. Neither gives Joan permission to send personal texts.
+Try “Hey Joan, tell Alex I’ll be there in 20 minutes.” You can use your own words. For the Galaxy texting fix, use **Joan 2.9.6 or later** on your phone and **2.0.25 or later** on the Jetson.
 
 **Joan no longer checks who is speaking for outgoing personal texts.** The paired Jetson handles this change for new and existing Android clients. Anyone heard by Joan at home or on the unlocked primary phone could request a text, approve a sensitive message or grant or revoke lasting permission to text someone. Anyone using unlocked Chat can send routine texts to approved contacts.
+
+Check **Settings → Connection → Devices** for **Primary phone**. On that phone, allow **Contacts** and **Send SMS** under **Settings → Optional access**. Set a working default SMS line in Android. Carrier charges may apply. **Home text history** and **Website requests** have separate permissions. Neither gives Joan permission to send personal texts.
 
 1. Ask Joan by voice to text someone. If two contacts match, tell her which person you mean. Confirm the name and last digits of the number before granting permission. Say whether you also want to send the pending message. You can revoke a person's permission by voice. Replacing the pairing clears these permissions.
 2. For routine texts to approved people, ask Joan at home, speak to your unlocked primary phone or type directly in **Chat**. The home speaker can relay a text while the primary phone is locked. Private Mode pauses personal texting.
 3. Changes to recipient permissions and sensitive messages need explicit spoken approval. Joan can ask to grant permission and send a routine message together. She asks separately about sending a sensitive message. If Joan asks while you’re in Chat, tap the regular microphone to answer. A clear “yes” answers the current question once.
-4. The app keeps replies with the current conversation for up to two minutes. Muting, changing microphones, locking the phone, leaving the conversation, disconnecting or entering Private Mode ends the phone session. If a prompt expires, make a new request.
+4. Answer a pending question within 45 seconds. The phone session lasts up to two minutes. Muting, changing microphones, locking the phone, leaving the conversation, disconnecting or entering Private Mode ends the phone session. If a prompt expires, make a new request.
 
 Every message Joan sends includes **🤖 Joan**. A reply can use a live, verified Android notification action, including Google Messages. Android accepting a reply does not prove delivery or RCS use. New texts and replies with no available action use SMS, which may have different privacy protections. If the result is uncertain, check the conversation before trying again. Joan does not switch to SMS after a possible submission or to bypass an app's unlock requirement.
-
-Android 2.9.6 can split a long SMS locally if the phone’s built-in splitter fails or changes the text. This keeps the 🤖 Joan signature and the complete message intact without requesting more permissions. Joan submits all parts together and tracks sending and delivery separately. She never retries an uncertain or partial submission automatically.
 
 For personal texts by voice, Joan checks pronunciations on the phone. A unique match needs no spelling confirmation. Multiple contacts or lines with the same spoken name require clarification. Typed requests, phone numbers and saved contact references retain their original matching rules.
 
 The offline index is generated by [build_spoken_names.py](scripts/build_spoken_names.py) from CMUdict 1.1.1. It groups spellings with identical sets of American English pronunciations, including stress. Words outside the dictionary match literally. The [CMUdict notice](app/src/main/resources/joan/cmudict-license.txt) ships with the index.
+
+### When your phone is asleep
+
+Ask the Jetson directly. Starting in Joan 2.9.4, a configured Jetson can wake the primary phone over Firebase Cloud Messaging. If Android allows notifications, **Connecting to Joan** appears for up to 30 seconds. You can leave the phone locked without tapping anything. Joan waits up to 135 seconds for the phone to reconnect on an opening request. If that wait expires, there’s no queued message to send later.
+
+Wake signals require Google Play services, internet access and a [wake-enabled build](#build-and-upgrade). The authenticated primary phone registers a token, a random pairing reference and readiness flags with the Jetson. A wake signal carries the reference, an operation name, a one-time value and an expiry. No recipient, message or pairing credentials go through Firebase. The phone rejects mismatched, expired or repeated signals. Reconnecting cannot approve or replay a request.
+
+### Did my text go through?
+
+| What you hear | What to do |
+| --- | --- |
+| Joan is waiting for your phone | Give it time to reconnect. A connection notification only means the phone is trying. |
+| Nothing was sent | Check the reason Joan gave. For SMS, check the primary phone’s permission, default line and cellular service before making a fresh request. |
+| Submitted | Joan handed the request to Android or the messaging app. Give it time and check the conversation before asking again. |
+| Sent | Android confirmed sending every SMS part. Delivery can still be pending. |
+| Delivered | Every SMS part has a delivery report. This does not tell you whether the recipient read it. |
+| Partial or uncertain | Check the conversation first. Repeating the request can duplicate some or all of the text. Joan won’t retry automatically. |
+
+Joan briefly checks the same personal SMS attempt for send confirmations. A later receipt can update the phone’s record after Joan answers.
+
+**Galaxy fix in 2.9.6.** The 🤖 signature makes even an English message use Unicode. Some phones deny a carrier lookup when Android splits a long text. Joan now splits it locally if the built-in splitter fails or changes the wording. She keeps whole characters together and submits all parts in one call. The fix needs no additional phone permission.
+
+The [Jetson troubleshooting guide](https://github.com/rhenretta/joan.jetson/blob/master/docs/MOBILE.md#check-texting-without-sending-a-message) explains how to test wake, contact access and SMS preparation without texting anyone.
 
 ## Home text history
 
