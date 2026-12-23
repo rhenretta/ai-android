@@ -112,6 +112,8 @@ In **Settings**, use **Phone rules** to change future screening and **Recent dec
 
 Android can start the original sound before a listener receives the notification. Joan leaves quiet items, calls, alarms, ongoing services and unreadable content alone. For an eligible item, the phone saves it before requesting cancellation and keeps the source app's temporary open and reply actions.
 
+Expand an alert in the notification shade to see the original text and any picture Android made available to Joan. For example, a Ring snapshot can arrive after the doorbell alert. Joan updates that alert silently. Tap it to open the source app, or use the available action buttons. Joan keeps notification pictures in a limited memory cache on the phone and excludes them from screening requests and History. If the picture is unavailable, the alert still shows the text.
+
 For screening, the phone sends the current notification, relevant rules and limited signals such as a starred contact or recent interaction. It keeps raw contact notes, SMS history, call records, calendar titles, screen transcripts and old chat history out of screening requests. Joan can use her configured model provider. Provider processing is separate from the history Joan saves.
 
 - **Alerts** include direct messages by default, unless they are spam or a matching rule holds them. Android's Do Not Disturb settings apply. Opening a conversation can clear its matching messages when conversation detection is enabled.

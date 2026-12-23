@@ -8,6 +8,7 @@ import android.content.Context
 import android.os.Build
 import android.os.Bundle
 import android.os.Parcelable
+import android.os.Process
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
@@ -18,17 +19,21 @@ import com.personal.pixelagent.data.settings.SecureSettingsStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.sync.Semaphore
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 class GatekeeperNotificationListener : NotificationListenerService() {
 
     private val listenerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val versions = ConcurrentHashMap<String, Long>()
     private val admissions = Channel<CapturedNotificationPayload>(128)
+    private val imageSlots = Semaphore(3)
     private lateinit var coalescer: BurstCoalescer<CapturedNotificationPayload>
 
     override fun onCreate() {
@@ -188,15 +193,6 @@ class GatekeeperNotificationListener : NotificationListenerService() {
             sender.ifBlank { title }
         )
 
-        // 1. Cache PendingIntent + RemoteInput actions BEFORE canceling the notification
-        app.container.actionIntentCache.captureFromNotification(
-            sbnKey = sbn.key,
-            packageName = sbn.packageName,
-            senderKey = senderKey,
-            senderDisplay = sender.ifBlank { title },
-            notification = notification
-        )
-
         val payload = CapturedNotificationPayload(
             sbnKey = sbn.key,
             shortcutId = shortcutId,
@@ -219,7 +215,34 @@ class GatekeeperNotificationListener : NotificationListenerService() {
 
         coalescer.cancel(sbn.key) { it.postedAt <= sbn.postTime }
         versions[sbn.key] = sbn.postTime
-        if (!admissions.trySend(payload).isSuccess) leaveInShade(app, sbn)
+        val cache = app.container.actionIntentCache
+        val entry = cache.captureFromNotification(
+            sbn.key, sbn.packageName, senderKey, sender.ifBlank { title }, notification, sbn.postTime
+        )
+        fun admit() {
+            if (versions[sbn.key] == sbn.postTime && !admissions.trySend(payload).isSuccess) leaveInShade(app, sbn)
+        }
+        if (!entry.hasImage || !imageSlots.tryAcquire()) {
+            admit()
+            return
+        }
+        // The grant can expire on cancellation. Bound both concurrent readers and how long
+        // this alert waits for its provider. Other alerts can enter the journal immediately.
+        val preview = listenerScope.async(Dispatchers.IO) {
+            try {
+                runCatching {
+                    NotificationPreview.capture(app, sbn.packageName, notification, sbn.user == Process.myUserHandle())
+                }.getOrNull()
+            } finally {
+                imageSlots.release()
+            }
+        }
+        listenerScope.launch(Dispatchers.Main.immediate) {
+            val image = withTimeoutOrNull(400L) { preview.await() }
+            if (versions[sbn.key] != sbn.postTime) return@launch
+            if (image != null) cache.attachPreview(entry, image)
+            admit()
+        }
     }
 
     private fun leaveInShade(app: PixelAgentApp, sbn: StatusBarNotification) {

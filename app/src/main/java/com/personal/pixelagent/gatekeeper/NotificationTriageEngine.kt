@@ -77,10 +77,13 @@ internal fun TriageVerdict.applyDirectTextDefault(
 
 internal enum class InboxUpdate { APPLIED, STALE, REFRESH_FAILED }
 
-// An action-only repost is not another delivery, even after an incomplete review.
-internal fun NotificationRecordEntity.sameDelivery(payload: CapturedNotificationPayload, threadJson: String): Boolean {
+// A picture or action can arrive after the text, even after an incomplete review.
+internal fun NotificationRecordEntity.sameDelivery(
+    payload: CapturedNotificationPayload, threadJson: String, pictureUpdate: Boolean? = null
+): Boolean {
     val sameMessage = payload.latestMessageAt != null && payload.latestMessageAt == latestMessageAt
-    return sbnKey == payload.sbnKey && (sameMessage || !clearedFromDigest || postedAt == payload.postedAt) &&
+    val samePost = sameMessage || postedAt == payload.postedAt || (pictureUpdate ?: !clearedFromDigest)
+    return sbnKey == payload.sbnKey && samePost &&
         title == payload.title && body == payload.body && sender == payload.sender &&
         (sameMessage || threadMessagesJson == threadJson) && category == payload.category &&
         shortcutId == payload.shortcutId && latestMessageAt == payload.latestMessageAt
@@ -111,17 +114,18 @@ class NotificationTriageEngine(
         val threadJson = json.encodeToString(payload.messagingThreadLines)
         val latest = dao.getLatestNotificationForKey(payload.sbnKey)
         if (latest != null && latest.postedAt > payload.postedAt) return
-        if (latest != null && latest.sameDelivery(payload, threadJson)) {
-            actionIntentCache.bindRecordId(latest.id, payload.sbnKey)
-            if (!latest.clearedFromDigest && latest.tier.showsUrgentAlert()) {
-                routingMutex.withLock {
-                    if (dao.getNotificationById(latest.id) == latest) {
-                        channelsManager.updateUrgentActions(
-                            latest.id,
-                            actionIntentCache.getByRecordId(latest.id),
-                            sourcePostedAt = latest.postedAt
-                        )
-                    }
+        val pictureUpdate = latest?.let { actionIntentCache.pictureUpdate(it, payload) }
+        if (latest != null && latest.sameDelivery(payload, threadJson, pictureUpdate)) {
+            routingMutex.withLock {
+                if (settingsStore.pairing != owner || dao.getNotificationById(latest.id) != latest) return@withLock
+                actionIntentCache.bindRecordId(latest.id, payload.sbnKey, payload.postedAt, sameDelivery = true)
+                if (!latest.clearedFromDigest && latest.tier.showsUrgentAlert()) {
+                    channelsManager.updateUrgentNotification(
+                        latest.id,
+                        actionIntentCache.getByRecordId(latest.id),
+                        sourcePostedAt = latest.postedAt,
+                        fullBody = latest.body
+                    )
                 }
             }
             return
@@ -209,7 +213,7 @@ class NotificationTriageEngine(
             saved.superseded.filter { it.tier.showsUrgentAlert() }.forEach {
                 channelsManager.cancelUrgentNotification(it.id)
             }
-            actionIntentCache.bindRecordId(recordId, payload.sbnKey)
+            actionIntentCache.bindRecordId(recordId, payload.sbnKey, payload.postedAt)
 
             if (showUrgent) {
                 channelsManager.postUrgentBreakthrough(
@@ -217,6 +221,7 @@ class NotificationTriageEngine(
                     appName = payload.appName,
                     title = payload.title,
                     body = decision.urgentBody ?: payload.body,
+                    fullBody = payload.body,
                     cachedActions = actionIntentCache.getByRecordId(recordId),
                     isErrorPassthrough = decision.tier == TriageTier.PASSTHROUGH_ERROR,
                     sourcePostedAt = payload.postedAt,

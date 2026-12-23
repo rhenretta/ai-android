@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
 import android.service.notification.StatusBarNotification
@@ -102,7 +103,8 @@ class NotificationChannelsManager(private val context: Context) {
         isErrorPassthrough: Boolean = false,
         allowSound: Boolean = true,
         conversationKey: String? = null,
-        supersededRecordIds: Set<Long> = emptySet()
+        supersededRecordIds: Set<Long> = emptySet(),
+        fullBody: String = body
     ) {
         ensureChannelsCreated()
 
@@ -111,6 +113,7 @@ class NotificationChannelsManager(private val context: Context) {
         val renderedConversationKey = conversationKey
             ?: active?.notification?.extras?.getString(EXTRA_PIXEL_CONVERSATION_KEY)
         val headerPrefix = if (isErrorPassthrough) "$appName (Unreviewed)" else appName
+        val subText = cachedActions?.preview?.subText?.takeUnless { it == appName || it == title || it == fullBody }
         val extrasBundle = Bundle().apply {
             putLong(EXTRA_PIXEL_RECORD_ID, recordId)
             putLong(EXTRA_PIXEL_SOURCE_POSTED_AT, sourcePostedAt)
@@ -133,10 +136,10 @@ class NotificationChannelsManager(private val context: Context) {
         val builder = Notification.Builder(context, channel)
             .setSmallIcon(R.drawable.ic_agent_shield)
             .setVisibility(Notification.VISIBILITY_SECRET)
-            .setSubText(headerPrefix)
+            .setSubText(if (subText == null) headerPrefix else "$headerPrefix · $subText")
             .setContentTitle(title)
             .setContentText(body)
-            .setStyle(Notification.BigTextStyle().bigText(body))
+            .setStyle(Notification.BigTextStyle().bigText(fullBody))
             .setCategory(Notification.CATEGORY_MESSAGE)
             .setAutoCancel(true)
             .setOnlyAlertOnce(silent)
@@ -147,7 +150,7 @@ class NotificationChannelsManager(private val context: Context) {
             builder.suppressUrgentAlert(tag ?: recordTag)
         }
 
-        notificationManager.notify(tag, id, builder.build())
+        postWithPreview(tag, id, builder, cachedActions?.preview, fullBody)
         for (previous in activeNotifications) {
             val previousRecordId = previous.recordId()
             if ((previousRecordId == recordId || previousRecordId in supersededRecordIds) &&
@@ -159,20 +162,59 @@ class NotificationChannelsManager(private val context: Context) {
     }
 
     @Synchronized
-    fun updateUrgentActions(
+    fun updateUrgentNotification(
         recordId: Long,
         cachedActions: CachedNotificationActions?,
-        sourcePostedAt: Long? = null
+        sourcePostedAt: Long,
+        fullBody: String
     ) {
         val active = findUrgentNotification(recordId) ?: return
-        if (sourcePostedAt != null && active.sourcePostedAt() != sourcePostedAt) return
+        if (active.sourcePostedAt() != sourcePostedAt) return
 
         val updated = Notification.Builder.recoverBuilder(context, active.notification)
             .setOnlyAlertOnce(true)
             .setUrgentActions(recordId, cachedActions)
             .suppressUrgentAlert(active.tag ?: urgentNotificationTag(recordId))
-            .build()
-        notificationManager.notify(active.tag, active.id, updated)
+        postWithPreview(active.tag, active.id, updated, cachedActions?.preview, fullBody)
+    }
+
+    private fun postWithPreview(
+        tag: String?, id: Int, builder: Notification.Builder, preview: NotificationPreview?, fullBody: String
+    ) {
+        if (preview == null) {
+            notificationManager.notify(tag, id, builder.build())
+            return
+        }
+        try {
+            preview.thumbnail?.let { builder.setLargeIcon(it) }
+            preview.picture?.let { picture ->
+                val style = Notification.BigPictureStyle()
+                    .bigPicture(picture)
+                    .showBigPictureWhenCollapsed(true)
+                    .setSummaryText(preview.caption ?: fullBody)
+                preview.expandedTitle?.let(style::setBigContentTitle)
+                preview.description?.let(style::setContentDescription)
+                builder.setContentText(fullBody).setStyle(style)
+            }
+            notificationManager.notify(tag, id, builder.build())
+        } catch (_: RuntimeException) {
+            // Some devices reject a large image during delivery. Keep the same alert
+            // and tap target, even when the framework can only render its text.
+            val textOnly = builder.setLargeIcon(null as Bitmap?)
+                .setStyle(Notification.BigTextStyle().bigText(fullBody))
+                .setOnlyAlertOnce(true)
+                .build()
+            // build() writes style fields into the builder's extras. Changing styles
+            // alone leaves the rejected bitmap in the outgoing parcel.
+            textOnly.extras.apply {
+                remove(Notification.EXTRA_PICTURE)
+                remove(Notification.EXTRA_PICTURE_ICON)
+                remove(Notification.EXTRA_PICTURE_CONTENT_DESCRIPTION)
+                remove(Notification.EXTRA_SHOW_BIG_PICTURE_WHEN_COLLAPSED)
+                remove(Notification.EXTRA_LARGE_ICON_BIG)
+            }
+            notificationManager.notify(tag, id, textOnly)
+        }
     }
 
     @Synchronized
@@ -198,8 +240,7 @@ class NotificationChannelsManager(private val context: Context) {
         recordId: Long,
         cachedActions: CachedNotificationActions?
     ): Notification.Builder {
-        val reply = cachedActions?.replyAction
-        if (reply == null) setActions() else setActions(reply)
+        setActions(*cachedActions?.buttons.orEmpty().toTypedArray())
         return setContentIntent(cachedActions?.contentIntent ?: openUrgentInAgent(recordId))
     }
 

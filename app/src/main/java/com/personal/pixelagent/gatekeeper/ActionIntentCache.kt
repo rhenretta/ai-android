@@ -8,6 +8,7 @@ import android.content.Intent
 import android.os.Bundle
 import android.util.LruCache
 import com.personal.pixelagent.data.local.AgentDao
+import com.personal.pixelagent.data.local.NotificationRecordEntity
 import com.personal.pixelagent.data.local.SenderEngagementEntity
 
 data class CachedNotificationActions(
@@ -17,7 +18,13 @@ data class CachedNotificationActions(
     val senderDisplay: String,
     val contentIntent: PendingIntent?,
     val replyAction: Notification.Action?,
-    val remoteInputs: Array<RemoteInput>?
+    val remoteInputs: Array<RemoteInput>?,
+    val postedAt: Long,
+    val sourceWhen: Long,
+    val hasImage: Boolean,
+    val hasPicture: Boolean,
+    val buttons: List<Notification.Action>,
+    val preview: NotificationPreview? = null
 )
 
 /**
@@ -27,12 +34,18 @@ data class CachedNotificationActions(
  */
 class ActionIntentCache(private val dao: AgentDao) {
 
-    private val bySbnKey = LruCache<String, CachedNotificationActions>(150)
+    private val pending = LruCache<Pair<String, Long>, CachedNotificationActions>(150)
     private val byRecordId = LruCache<Long, CachedNotificationActions>(150)
+    // Keep images out of the journal, database and long-lived action entries. Eviction
+    // must never invalidate a tap or a reply. Android may reuse a key for another event.
+    private val previews = object : LruCache<Pair<String, Long>, NotificationPreview>(12 * 1024 * 1024) {
+        override fun sizeOf(key: Pair<String, Long>, value: NotificationPreview) = maxOf(96 * 1024, value.byteCount)
+    }
 
     @Synchronized internal fun clear() {
-        bySbnKey.evictAll()
+        pending.evictAll()
         byRecordId.evictAll()
+        previews.evictAll()
     }
 
     fun captureFromNotification(
@@ -40,42 +53,97 @@ class ActionIntentCache(private val dao: AgentDao) {
         packageName: String,
         senderKey: String,
         senderDisplay: String,
-        notification: Notification
+        notification: Notification,
+        postedAt: Long
     ): CachedNotificationActions {
-        var foundReplyAction: Notification.Action? = null
-        var foundRemoteInputs: Array<RemoteInput>? = null
-
-        notification.actions?.forEach { action ->
-            val inputs = action.remoteInputs
-            if (!inputs.isNullOrEmpty() && foundReplyAction == null) {
-                foundReplyAction = action
-                foundRemoteInputs = inputs
-            }
-        }
-
+        val actions = notification.actions.orEmpty()
+        val reply = actions.firstOrNull { it.actionIntent != null && !it.remoteInputs.isNullOrEmpty() }
+        // Forward only user-tapped buttons from the posting app. Do not import
+        // arbitrary extras, custom views or delete/full-screen intents.
+        val buttons = actions.asSequence().mapNotNull { action ->
+            val intent = action.actionIntent ?: return@mapNotNull null
+            if (action === reply) return@mapNotNull action
+            if (intent.creatorPackage != packageName || action.title.isNullOrBlank() ||
+                !action.remoteInputs.isNullOrEmpty() || !action.dataOnlyRemoteInputs.isNullOrEmpty() ||
+                action.isContextual) return@mapNotNull null
+            Notification.Action.Builder(null, action.title.toString(), intent)
+                .setAuthenticationRequired(action.isAuthenticationRequired)
+                .setSemanticAction(action.semanticAction)
+                .build()
+        }.take(3).toList()
+        val hasPicture = NotificationPreview.hasPicture(notification)
         val entry = CachedNotificationActions(
             sbnKey = sbnKey,
             packageName = packageName,
             senderKey = senderKey,
             senderDisplay = senderDisplay,
             contentIntent = notification.contentIntent,
-            replyAction = foundReplyAction,
-            remoteInputs = foundRemoteInputs
+            replyAction = reply,
+            remoteInputs = reply?.remoteInputs,
+            postedAt = postedAt,
+            sourceWhen = notification.`when`,
+            hasImage = hasPicture || NotificationPreview.hasThumbnail(notification),
+            hasPicture = hasPicture,
+            buttons = if (reply != null && reply !in buttons) buttons.take(2) + reply else buttons
         )
         synchronized(this) {
-            bySbnKey.put(sbnKey, entry)
+            val version = sbnKey to postedAt
+            previews.remove(version)
+            pending.put(version, entry)
         }
         return entry
     }
 
-    fun bindRecordId(recordId: Long, sbnKey: String) {
-        synchronized(this) {
-            bySbnKey.get(sbnKey)?.let { byRecordId.put(recordId, it) }
-        }
+    @Synchronized
+    fun attachPreview(entry: CachedNotificationActions, preview: NotificationPreview) {
+        val version = entry.sbnKey to entry.postedAt
+        if (pending.get(version) === entry) previews.put(version, preview)
     }
 
-    fun getByRecordId(recordId: Long): CachedNotificationActions? =
-        synchronized(this) { byRecordId.get(recordId) }
+    /** A camera can reuse both its notification key and the exact same words for a later visitor.
+     * A stable event time identifies a refresh. Allow a short text-to-image transition too,
+     * since an app may build a new notification with a fresh timestamp after downloading a photo.
+     */
+    @Synchronized
+    internal fun pictureUpdate(
+        previous: NotificationRecordEntity, payload: CapturedNotificationPayload
+    ): Boolean? {
+        if (payload.latestMessageAt != null || payload.isGroupConversation != null) return null
+        val before = byRecordId.get(previous.id) ?: return null
+        val next = pending.get(payload.sbnKey to payload.postedAt) ?: return null
+        if (!before.hasPicture && !next.hasPicture) return null
+        return (before.sourceWhen > 0 && before.sourceWhen == next.sourceWhen) ||
+            (!before.hasPicture && next.hasPicture && payload.postedAt - previous.postedAt in 0L..30_000L)
+    }
+
+    @Synchronized
+    fun bindRecordId(recordId: Long, sbnKey: String, postedAt: Long, sameDelivery: Boolean = false) {
+        val version = sbnKey to postedAt
+        val previous = byRecordId.get(recordId)
+        val entry = pending.remove(version)
+        if (entry == null) {
+            if (!sameDelivery) byRecordId.remove(recordId)
+            return
+        }
+        if (previous?.sbnKey == sbnKey && previous.postedAt != postedAt) {
+            if (previous.postedAt > postedAt) return
+            // A later buttons-only refresh of the same delivery can omit the camera image.
+            val old = previews.remove(sbnKey to previous.postedAt)
+            if (sameDelivery && old != null && !entry.hasImage) {
+                previews.put(version, old)
+                byRecordId.put(recordId, entry.copy(hasImage = true, hasPicture = old.picture != null))
+                return
+            }
+        }
+        byRecordId.put(recordId, entry)
+    }
+
+    @Synchronized
+    fun getByRecordId(recordId: Long): CachedNotificationActions? {
+        val entry = byRecordId.get(recordId) ?: return null
+        val preview = previews.get(entry.sbnKey to entry.postedAt) ?: return entry
+        return entry.copy(preview = preview)
+    }
 
     suspend fun openNotificationTarget(
         context: Context,
